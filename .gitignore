@@ -38,6 +38,8 @@ yarn-error.log*
 *.db.bak
 *.sqlite
 *.sqlite3
+feed_mode.json
+*.bak_*
 
 # Snapshots & live temp captures
 backend/snapshots/

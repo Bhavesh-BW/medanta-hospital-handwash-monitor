@@ -18,6 +18,10 @@ export default function App() {
   const [saveStatus, setSaveStatus] = useState('');
   const [hoveredTrend, setHoveredTrend] = useState(null);
   const [selectedSnapshot, setSelectedSnapshot] = useState(null);
+  const [feedSource, setFeedSource] = useState('live');
+  const [isVideoFullscreen, setIsVideoFullscreen] = useState(false);
+  const [streamEpoch, setStreamEpoch] = useState(0);
+  const videoFullscreenRef = useRef(null);
 
   // Fetch state periodically
   const fetchState = async () => {
@@ -30,6 +34,9 @@ export default function App() {
           setStations(data.stations);
         }
       }
+      fetch(`${API_BASE}/api/feed-source`).then(r => r.ok ? r.json() : null).then(fs => {
+        if (fs?.mode) setFeedSource(fs.mode);
+      }).catch(() => null);
     } catch (e) {
       console.error("Failed to fetch state:", e);
     }
@@ -90,6 +97,50 @@ export default function App() {
 
   const selectedWorker = state?.workers?.[selectedStation.id] || {};
 
+  const openVideoFullscreen = () => {
+    setStreamEpoch((v) => v + 1);
+    setIsVideoFullscreen(true);
+  };
+
+  const closeVideoFullscreen = () => {
+    if (document.fullscreenElement && document.exitFullscreen) {
+      document.exitFullscreen().catch(() => {});
+    }
+    setIsVideoFullscreen(false);
+    setStreamEpoch((v) => v + 1);
+  };
+
+  useEffect(() => {
+    if (!isVideoFullscreen) return undefined;
+    const el = videoFullscreenRef.current;
+    let enteredNativeFs = false;
+
+    if (el && el.requestFullscreen) {
+      el.requestFullscreen().catch(() => {});
+    }
+
+    const onFsChange = () => {
+      if (document.fullscreenElement === el) {
+        enteredNativeFs = true;
+      } else if (enteredNativeFs && !document.fullscreenElement) {
+        setIsVideoFullscreen(false);
+      }
+    };
+
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        closeVideoFullscreen();
+      }
+    };
+
+    document.addEventListener('fullscreenchange', onFsChange);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('fullscreenchange', onFsChange);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [isVideoFullscreen]);
+
   const openBigScreen = (station) => {
     setBigScreenStation({
       id: station.id,
@@ -128,6 +179,26 @@ export default function App() {
       }
     } catch (err) {
       setSaveStatus('❌ Error: ' + err.message);
+    }
+  };
+
+  const handleToggleFeedSource = async () => {
+    const nextMode = feedSource === 'demo' ? 'live' : 'demo';
+    try {
+      const res = await fetch(`${API_BASE}/api/feed-source`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: nextMode })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.mode) {
+        setFeedSource(data.mode);
+        setTimeout(() => setStreamEpoch((v) => v + 1), 350);
+        fetchState();
+        fetchEvents();
+      }
+    } catch (e) {
+      console.error("Toggle feed source error:", e);
     }
   };
 
@@ -190,6 +261,40 @@ export default function App() {
           </div>
         </div>
         <div className="header-actions">
+          {/* Feed Source Mode Toggle Pill */}
+          <button
+            type="button"
+            onClick={handleToggleFeedSource}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '7px',
+              padding: '6px 14px',
+              borderRadius: '8px',
+              fontSize: '12px',
+              fontWeight: '700',
+              cursor: 'pointer',
+              border: feedSource === 'demo' ? '1.5px solid #8b5cf6' : '1.5px solid #10b981',
+              backgroundColor: feedSource === 'demo' ? '#f5f3ff' : '#ecfdf5',
+              color: feedSource === 'demo' ? '#6d28d9' : '#047857',
+              boxShadow: '0 1px 2px rgba(0,0,0,0.04)',
+              transition: 'all 0.2s ease'
+            }}
+            title={feedSource === 'demo' ? "Currently playing Demo Recordings. Click to switch to Live RTSP Feeds." : "Currently streaming Live RTSP Feeds. Click to switch to Demo Recordings."}
+          >
+            <span style={{
+              width: '8px',
+              height: '8px',
+              borderRadius: '50%',
+              backgroundColor: feedSource === 'demo' ? '#7c3aed' : '#10b981',
+              boxShadow: feedSource === 'demo' ? '0 0 6px #7c3aed' : '0 0 6px #10b981'
+            }}></span>
+            <span>{feedSource === 'demo' ? '🎬 Demo Mode (Recordings)' : '🟢 Live Feeds Active'}</span>
+            <span style={{ fontSize: '10px', opacity: 0.7, textDecoration: 'underline', marginLeft: '2px' }}>
+              (Switch)
+            </span>
+          </button>
+
           <span style={{ fontSize: 13, color: '#475569', fontWeight: 600 }}>
             {new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
           </span>
@@ -886,12 +991,21 @@ export default function App() {
                 {selectedStation.name} ({selectedWorker.fps ? `${selectedWorker.fps} FPS` : 'Connecting...'})
               </div>
             </div>
-            <button
-              className="btn btn-secondary btn-sm"
-              onClick={() => openBigScreen(selectedStation)}
-            >
-              📐 Setup Basin Zones
-            </button>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <button
+                className="btn btn-secondary btn-sm"
+                onClick={openVideoFullscreen}
+                title="View video in full screen"
+              >
+                ⛶ Full Screen
+              </button>
+              <button
+                className="btn btn-secondary btn-sm"
+                onClick={() => openBigScreen(selectedStation)}
+              >
+                📐 Setup Basin Zones
+              </button>
+            </div>
           </div>
 
           <div
@@ -899,11 +1013,15 @@ export default function App() {
             onClick={() => openBigScreen(selectedStation)}
             title="Click to open Little Big Screen Zone Setup"
           >
-            <img
-              className="feed-img"
-              src={`${API_BASE}/devices/${selectedStation.id}/stream.mjpg`}
-              alt={selectedStation.name}
-            />
+            {!isVideoFullscreen && (
+              <img
+                key={`card-${selectedStation.id}-${feedSource}-${streamEpoch}`}
+                className="feed-img"
+                src={`${API_BASE}/devices/${selectedStation.id}/stream.mjpg?v=${streamEpoch}`}
+                alt={selectedStation.name}
+                onError={() => setTimeout(() => setStreamEpoch((v) => v + 1), 1200)}
+              />
+            )}
 
             <div className="feed-hover-overlay">
               🔍 Click for Large Basin Setup
@@ -1064,6 +1182,58 @@ export default function App() {
           onClose={() => setBigScreenStation(null)}
           saveStatus={saveStatus}
         />
+      )}
+
+      {/* ── PURE FULL SCREEN LIVE VIDEO VIEW ── */}
+      {isVideoFullscreen && (
+        <div
+          ref={videoFullscreenRef}
+          style={{
+            position: 'fixed',
+            inset: 0,
+            width: '100vw',
+            height: '100vh',
+            background: '#000',
+            zIndex: 9999,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+          }}
+        >
+          <img
+            key={`fs-${selectedStation.id}-${feedSource}-${streamEpoch}`}
+            src={`${API_BASE}/devices/${selectedStation.id}/stream.mjpg?v=${streamEpoch}`}
+            alt={selectedStation.name}
+            onError={() => setTimeout(() => setStreamEpoch((v) => v + 1), 1200)}
+            style={{
+              width: '100%',
+              height: '100%',
+              objectFit: 'contain',
+              display: 'block',
+            }}
+          />
+          <button
+            type="button"
+            onClick={closeVideoFullscreen}
+            style={{
+              position: 'fixed',
+              top: 18,
+              right: 20,
+              zIndex: 10000,
+              background: 'rgba(15, 23, 42, 0.78)',
+              color: '#f8fafc',
+              border: '1px solid rgba(255, 255, 255, 0.28)',
+              borderRadius: 8,
+              padding: '8px 14px',
+              fontSize: 13,
+              fontWeight: 600,
+              cursor: 'pointer',
+              backdropFilter: 'blur(6px)',
+            }}
+          >
+            ✕ Return to Default View
+          </button>
+        </div>
       )}
 
       {/* ── SNAPSHOT PREVIEW MODAL ── */}

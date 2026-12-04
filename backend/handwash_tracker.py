@@ -15,6 +15,7 @@ Port: 8196
 
 import sys
 import os
+import math
 import time
 import json
 import uuid
@@ -25,11 +26,19 @@ from pathlib import Path
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 
-os.environ.setdefault('OPENCV_FFMPEG_CAPTURE_OPTIONS', 'rtsp_transport;tcp')
+os.environ.setdefault('OMP_NUM_THREADS', '2')
+os.environ.setdefault('MKL_NUM_THREADS', '2')
+os.environ.setdefault('OPENBLAS_NUM_THREADS', '2')
+os.environ.setdefault('OMP_WAIT_POLICY', 'PASSIVE')
+os.environ.setdefault('OPENCV_FFMPEG_CAPTURE_OPTIONS', 'rtsp_transport;tcp|fflags;nobuffer|flags;low_delay')
 import cv2
 import numpy as np
 import torch
 from ultralytics import YOLO
+
+cv2.setNumThreads(2)
+if not torch.cuda.is_available():
+    torch.set_num_threads(2)
 
 # ── Paths & Globals ──────────────────────────────────────────────────────────
 ROOT = Path(__file__).resolve().parent
@@ -40,7 +49,50 @@ SNAPSHOTS_DIR = ROOT / 'snapshots'
 MODELS_DIR = ROOT / 'models'
 if not MODELS_DIR.exists():
     MODELS_DIR = ROOT.parent.parent / 'medanta-hospital-counter-monitor' / 'backend' / 'models'
-DB_PATH = Path(os.environ.get('HANDWASH_MONITOR_DB', str(ROOT / 'handwash_monitor.db')))
+LIVE_DB_PATH = Path(os.environ.get('HANDWASH_MONITOR_DB', str(ROOT / 'handwash_monitor.db')))
+DEMO_DB_PATH = Path(str(ROOT / 'handwash_monitor_demo.db'))
+RECORDINGS_DIR = ROOT / "recordings"
+
+def get_playlist(path_or_dir):
+    if not path_or_dir:
+        return []
+    p = str(path_or_dir)
+    if os.path.isdir(p):
+        files = sorted([
+            os.path.join(p, f) for f in os.listdir(p)
+            if f.lower().endswith(('.mp4', '.avi', '.mkv', '.mov', '.ts'))
+        ])
+        if files:
+            return files
+    if not os.path.exists(p) and os.path.isdir(os.path.dirname(p)):
+        parent = os.path.dirname(p)
+        prefix = os.path.basename(p)
+        matched = sorted([
+            os.path.join(parent, f) for f in os.listdir(parent)
+            if f.lower().startswith(prefix.lower()) and f.lower().endswith(('.mp4', '.avi', '.mkv', '.mov', '.ts'))
+        ])
+        if matched:
+            return matched
+    if os.path.isfile(p):
+        return [p]
+    return [p]
+
+DEMO_HANDWASH_RECORDINGS = {
+    'cathlab_scrub': str(RECORDINGS_DIR / "cathlab_scrub"),
+    'near_ot_scrub': str(RECORDINGS_DIR / "near_ot_scrub"),
+    'CathlabNS': str(RECORDINGS_DIR / "cathlab_scrub"),
+    'NearOT': str(RECORDINGS_DIR / "near_ot_scrub"),
+}
+MODE_STATE_FILE = ROOT / "feed_mode.json"
+CURRENT_FEED_MODE = 'live'
+if os.path.exists(MODE_STATE_FILE):
+    try:
+        with open(MODE_STATE_FILE, 'r') as fp:
+            CURRENT_FEED_MODE = json.load(fp).get('mode', 'live')
+    except Exception:
+        pass
+
+DB_PATH = DEMO_DB_PATH if CURRENT_FEED_MODE == 'demo' else LIVE_DB_PATH
 
 os.makedirs(SNAPSHOTS_DIR, exist_ok=True)
 
@@ -66,16 +118,16 @@ DEFAULT_INITIAL_STATIONS = [
         'active': True,
         # Basin zone covers the stainless steel scrub sink and rubber mat on the left
         'basin_zone': [
-            [0.08, 0.42],
-            [0.35, 0.42],
-            [0.38, 0.88],
-            [0.10, 0.88]
+            [0.159, 0.32],
+            [0.332, 0.327],
+            [0.341, 0.778],
+            [0.16, 0.767]
         ],
         # Corridor path walking down the hallway
         'corridor_zone': [
-            [0.39, 0.20],
-            [0.65, 0.20],
-            [0.65, 0.95],
+            [0.355, 0.174],
+            [0.513, 0.114],
+            [0.733, 0.817],
             [0.39, 0.95]
         ]
     },
@@ -89,17 +141,17 @@ DEFAULT_INITIAL_STATIONS = [
         'active': True,
         # Basin recess and floor mat on right wall near OT 26
         'basin_zone': [
-            [0.72, 0.26],
-            [0.95, 0.26],
-            [0.95, 0.68],
-            [0.72, 0.68]
+            [0.752, 0.365],
+            [0.789, 0.151],
+            [0.847, 0.293],
+            [0.794, 0.569]
         ],
         # Corridor leading to OT doors
         'corridor_zone': [
-            [0.32, 0.15],
-            [0.68, 0.15],
-            [0.68, 0.95],
-            [0.32, 0.95]
+            [0.495, 0.039],
+            [0.709, 0.08],
+            [0.698, 0.781],
+            [0.414, 0.807]
         ]
     }
 ]
@@ -143,18 +195,63 @@ def _iou(boxA, boxB):
     return interArea / union if union > 0 else 0.0
 
 
+def _infer_sink_side(basin_poly, corridor_poly):
+    """Determine whether the wash basin sits on the 'left' or 'right' side of the corridor."""
+    if not basin_poly:
+        return 'left'
+    basin_cx = sum(p[0] for p in basin_poly) / len(basin_poly)
+    if corridor_poly:
+        corr_cx = sum(p[0] for p in corridor_poly) / len(corridor_poly)
+        return 'left' if basin_cx <= corr_cx else 'right'
+    return 'left' if basin_cx < 0.5 else 'right'
+
+
+def _angle_deg(a, b, c):
+    """Compute interior angle ABC in degrees for 2D points a, b, c."""
+    ba = (a[0] - b[0], a[1] - b[1])
+    bc = (c[0] - b[0], c[1] - b[1])
+    nba = math.hypot(ba[0], ba[1])
+    nbc = math.hypot(bc[0], bc[1])
+    if nba < 1e-3 or nbc < 1e-3:
+        return 180.0
+    cos_v = max(-1.0, min(1.0, (ba[0] * bc[0] + ba[1] * bc[1]) / (nba * nbc)))
+    return math.degrees(math.acos(cos_v))
+
+
 class Track:
-    def __init__(self, track_id, bbox, conf, now):
+    def __init__(self, track_id, bbox, conf, now, keypoints=None):
         self.track_id = track_id
         self.bbox = bbox
         self.conf = conf
+        self.keypoints = keypoints
+        self.prev_keypoints = keypoints
         self.created_at = now
         self.last_seen = now
+        self.last_tick_ts = now
         self.misses = 0
+
+        # Movement & camera-axis direction tracking
+        self.history = collections.deque(maxlen=60)
+        self.movement_state = 'initializing'   # 'stationary' | 'towards_camera' | 'away_from_camera' | 'moving'
+        self.last_direction = 'stationary'
+
+        # 3-Layer Active Wash Verification state
+        self.prev_upper_roi = None
+        self.motion_ema = 0.0
+        self.kp_motion_ema = 0.0
+        self.facing_sink = True
+        self.wash_posture = False
+        self.scrub_active = False
+        self.wash_reason = 'stationary'        # 'active_scrub' | 'idle_no_motion' | 'not_facing_sink' | 'arms_down'
 
         # Hand wash state
         self.in_basin = False
         self.basin_entry_time = None
+        self.zone_entry_pt = None
+        self.stationary_duration = 0.0
+        self.last_stationary_ts = None
+        self.active_wash_duration = 0.0
+        self.last_active_scrub_ts = None
         self.wash_duration = 0.0
         self.is_compliant = False
         self.logged_event = False
@@ -164,11 +261,163 @@ class Track:
         self.corridor_entry_time = None
         self.ever_visited_basin = False
 
-    def update(self, bbox, conf, now):
+    def update(self, bbox, conf, now, keypoints=None):
         self.bbox = bbox
         self.conf = conf
+        self.prev_keypoints = self.keypoints
+        if keypoints is not None:
+            self.keypoints = keypoints
         self.last_seen = now
         self.misses = 0
+
+    def evaluate_pose_for_wash(self, sink_side='left'):
+        """Layer 1: Verify person is oriented toward the sink and elbows/arms are in wash posture."""
+        kps = self.keypoints
+        x1, y1, x2, y2 = self.bbox
+        bh = max(1.0, float(y2 - y1))
+
+        if kps is None or len(kps) < 13:
+            self.facing_sink = True
+            self.wash_posture = True
+            return self.facing_sink, self.wash_posture
+
+        # 1) Sink-facing / torso orientation check
+        nose = kps[0]
+        l_sho, r_sho = kps[5], kps[6]
+        facing = True
+        if l_sho[2] >= 0.25 and r_sho[2] >= 0.25:
+            sho_cx = 0.5 * (float(l_sho[0]) + float(r_sho[0]))
+            sho_w = abs(float(l_sho[0]) - float(r_sho[0]))
+            if nose[2] >= 0.30 and sho_w > 8.0:
+                # If nose is visibly turned toward the corridor side (away from sink), reject
+                if sink_side == 'left' and float(nose[0]) > sho_cx + 0.18 * sho_w:
+                    facing = False
+                elif sink_side == 'right' and float(nose[0]) < sho_cx - 0.18 * sho_w:
+                    facing = False
+
+        # 2) Wash posture check: bent elbow or forearm/elbow raised forward (not hanging straight down)
+        posture_ok = False
+        has_arm_kps = False
+        for (si, ei, wi, hi) in ((5, 7, 9, 11), (6, 8, 10, 12)):
+            s, e, w_kp, h_kp = kps[si], kps[ei], kps[wi], kps[hi]
+            if s[2] < 0.25 or e[2] < 0.25:
+                continue
+            has_arm_kps = True
+            if w_kp[2] >= 0.25:
+                ang = _angle_deg((float(s[0]), float(s[1])), (float(e[0]), float(e[1])), (float(w_kp[0]), float(w_kp[1])))
+                hip_y = float(h_kp[1]) if h_kp[2] >= 0.25 else (float(y1) + 0.58 * bh)
+                wrist_above_hip = float(w_kp[1]) < (hip_y + 0.04 * bh)
+                if ang < 152.0 or wrist_above_hip:
+                    posture_ok = True
+                    break
+            else:
+                # Distant/recessed bay (wrist occluded): check elbow elevation or sink-side extension
+                elbow_elevated = float(e[1]) < (float(s[1]) + 0.36 * bh)
+                if elbow_elevated:
+                    posture_ok = True
+                    break
+
+        if not has_arm_kps:
+            posture_ok = True
+
+        self.facing_sink = facing
+        self.wash_posture = posture_ok
+        return facing, posture_ok
+
+    def update_upper_motion(self, frame, sink_side='left'):
+        """Layer 2: Compute upper-body sink-side ROI motion energy + elbow/wrist keypoint variance."""
+        fh, fw = frame.shape[:2]
+        x1, y1, x2, y2 = self.bbox
+        bw = max(1, x2 - x1)
+        bh = max(1, y2 - y1)
+
+        ry1 = max(0, y1 + int(0.18 * bh))
+        ry2 = min(fh, y1 + int(0.66 * bh))
+        if sink_side == 'left':
+            rx1 = max(0, x1)
+            rx2 = min(fw, x1 + int(0.75 * bw))
+        else:
+            rx1 = max(0, x1 + int(0.25 * bw))
+            rx2 = min(fw, x2)
+
+        if (rx2 - rx1) >= 16 and (ry2 - ry1) >= 16:
+            crop = frame[ry1:ry2, rx1:rx2]
+            gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+            small = cv2.resize(gray, (48, 48), interpolation=cv2.INTER_AREA)
+            if self.prev_upper_roi is not None:
+                diff = float(np.mean(cv2.absdiff(small, self.prev_upper_roi)))
+                self.motion_ema = 0.60 * self.motion_ema + 0.40 * diff
+            self.prev_upper_roi = small
+
+        # Arm keypoint jitter (elbows 7,8 & wrists 9,10)
+        if self.keypoints is not None and self.prev_keypoints is not None:
+            deltas = []
+            for idx in (7, 8, 9, 10):
+                c_kp = self.keypoints[idx]
+                p_kp = self.prev_keypoints[idx]
+                if c_kp[2] >= 0.25 and p_kp[2] >= 0.25:
+                    deltas.append(math.hypot(float(c_kp[0]) - float(p_kp[0]), float(c_kp[1]) - float(p_kp[1])) / bh)
+            if deltas:
+                kp_m = sum(deltas) / len(deltas)
+                self.kp_motion_ema = 0.65 * self.kp_motion_ema + 0.35 * kp_m
+
+        facing, posture_ok = self.evaluate_pose_for_wash(sink_side)
+        has_motion = (self.motion_ema >= 3.2) or (self.kp_motion_ema >= 0.014)
+
+        if not facing:
+            self.scrub_active = False
+            self.wash_reason = 'not_facing_sink'
+        elif not has_motion:
+            self.scrub_active = False
+            self.wash_reason = 'idle_no_motion'
+        elif not posture_ok and self.motion_ema < 5.5:
+            self.scrub_active = False
+            self.wash_reason = 'arms_down'
+        else:
+            self.scrub_active = True
+            self.wash_reason = 'active_scrub'
+
+        return self.scrub_active
+
+    def update_movement(self, norm_pt, box_h_norm, now):
+        """Classify person motion over a ~0.75s window as stationary vs towards/away from camera."""
+        self.history.append((now, norm_pt[0], norm_pt[1], box_h_norm))
+
+        ref = None
+        for sample in self.history:
+            dt = now - sample[0]
+            if 0.35 <= dt <= 1.5:
+                ref = sample
+                if dt <= 0.9:
+                    break
+        if ref is None and len(self.history) >= 2:
+            oldest = self.history[0]
+            if (now - oldest[0]) >= 0.25:
+                ref = oldest
+
+        if ref is None:
+            self.movement_state = 'initializing'
+            return self.movement_state
+
+        dt = max(0.001, now - ref[0])
+        dx = norm_pt[0] - ref[1]
+        dy = norm_pt[1] - ref[2]
+        speed = math.hypot(dx, dy) / dt
+        vy = dy / dt
+
+        if speed < 0.028:
+            self.movement_state = 'stationary'
+        elif vy >= 0.022:
+            self.movement_state = 'towards_camera'
+            self.last_direction = 'towards_camera'
+        elif vy <= -0.022:
+            self.movement_state = 'away_from_camera'
+            self.last_direction = 'away_from_camera'
+        else:
+            self.movement_state = 'moving'
+            self.last_direction = 'moving'
+
+        return self.movement_state
 
     def is_dead(self, now, max_age_seconds=3.0):
         return (now - self.last_seen) > max_age_seconds
@@ -214,7 +463,7 @@ def _get_time_window(time_range):
 class Store:
     def __init__(self, db_path):
         self.db_path = db_path
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         self._init_db()
 
     def _get_conn(self):
@@ -617,6 +866,60 @@ class Store:
             }
 
 
+class _RTSPGrabber(threading.Thread):
+    """Decoupled live RTSP reader keeping only the freshest frame without buffer stall."""
+    def __init__(self, stream_url):
+        super().__init__(daemon=True)
+        self.stream_url = stream_url
+        self.lock = threading.Lock()
+        self.running = True
+        self.latest_frame = None
+        self.frame_seq = 0
+        self.error = None
+
+    def stop(self):
+        self.running = False
+
+    def get_latest(self):
+        with self.lock:
+            return self.latest_frame, self.frame_seq, self.error
+
+    def run(self):
+        while self.running:
+            cap = cv2.VideoCapture(self.stream_url, cv2.CAP_FFMPEG)
+            if not cap.isOpened():
+                with self.lock:
+                    self.error = f"Cannot open stream: {self.stream_url}"
+                time.sleep(2.5)
+                continue
+            try:
+                cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            except Exception:
+                pass
+            with self.lock:
+                self.error = None
+
+            fail_streak = 0
+            while self.running:
+                ret, frame = cap.read()
+                if not ret or frame is None:
+                    fail_streak += 1
+                    if fail_streak >= 15:
+                        with self.lock:
+                            self.error = "Stream disconnected, retrying..."
+                        break
+                    time.sleep(0.05)
+                    continue
+                fail_streak = 0
+                with self.lock:
+                    self.latest_frame = frame
+                    self.frame_seq += 1
+                    self.error = None
+            cap.release()
+            if self.running:
+                time.sleep(1.0)
+
+
 # ── Camera Worker & Handwash Detection Engine ────────────────────────────────
 class StationWorker(threading.Thread):
     def __init__(self, station_config, store, model_pool):
@@ -641,6 +944,7 @@ class StationWorker(threading.Thread):
         self.persons_at_basin = 0
         self.persons_in_corridor = 0
         self.total_persons = 0
+        self.active_movements = []
 
         self.basin_zone = station_config['basin_zone']
         self.corridor_zone = station_config['corridor_zone']
@@ -660,26 +964,94 @@ class StationWorker(threading.Thread):
 
     def stop(self):
         self.running = False
+        grabber = getattr(self, '_grabber', None)
+        if grabber is not None:
+            grabber.stop()
 
     def run(self):
         stream_url = self.config['stream']
+        if CURRENT_FEED_MODE == 'demo':
+            station_id = self.config.get('id', '')
+            stream_url = DEMO_HANDWASH_RECORDINGS.get(station_id, str(RECORDINGS_DIR / "cathlab_scrub"))
+
+        playlist = get_playlist(stream_url)
+        playlist_idx = 0
+        current_source = playlist[playlist_idx] if playlist else stream_url
+        is_file = (playlist and len(playlist) > 0 and os.path.isfile(playlist[0])) or os.path.isfile(current_source)
+        is_cpu = (DEVICE == 'cpu')
+        detect_interval = 0.25 if is_cpu else 0.12
+        infer_imgsz = 480 if is_cpu else 640
+
+        if not is_file:
+            self._grabber = _RTSPGrabber(stream_url)
+            self._grabber.start()
+            frame_times = collections.deque(maxlen=30)
+            last_seq = -1
+            last_detect_ts = 0.0
+            last_scan_ms = 0.0
+
+            while self.running:
+                frame_ref, seq, err = self._grabber.get_latest()
+                if err:
+                    with self.lock:
+                        self.error = err
+                if frame_ref is None or seq == last_seq:
+                    time.sleep(0.02)
+                    continue
+                last_seq = seq
+                frame = frame_ref.copy()
+                t0 = time.time()
+                h, w = frame.shape[:2]
+                now = t0
+
+                with self.lock:
+                    self.error = None
+                    if self.latest_snapshot is None or (now % 3.0 < 0.15):
+                        _, snap_buf = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
+                        self.latest_snapshot = snap_buf.tobytes()
+
+                ran_detect = False
+                if (now - last_detect_ts) >= detect_interval:
+                    ran_detect = True
+                    last_detect_ts = now
+                    last_scan_ms = self._detect_and_associate(frame, now, infer_imgsz)
+
+                self._step_tracks_and_publish(frame, w, h, now, t0, last_scan_ms, frame_times, update_motion=ran_detect)
+                if is_cpu:
+                    time.sleep(0.03)
+            self._grabber.stop()
+            return
+
+        last_detect_ts = 0.0
+        last_scan_ms = 0.0
         while self.running:
-            cap = cv2.VideoCapture(stream_url, cv2.CAP_FFMPEG)
+            current_source = playlist[playlist_idx] if (playlist and playlist_idx < len(playlist)) else stream_url
+            cap = cv2.VideoCapture(current_source, cv2.CAP_FFMPEG)
             if not cap.isOpened():
                 with self.lock:
-                    self.error = f"Cannot open stream: {stream_url}"
+                    self.error = f"Cannot open stream: {current_source}"
                 time.sleep(3.0)
                 continue
 
             with self.lock:
                 self.error = None
 
+            video_fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+            frame_delay = 1.0 / max(10.0, min(25.0, video_fps))
             frame_times = collections.deque(maxlen=30)
 
             while self.running:
                 t0 = time.time()
                 ret, frame = cap.read()
                 if not ret or frame is None:
+                    if is_file and playlist:
+                        playlist_idx = (playlist_idx + 1) % len(playlist)
+                        current_source = playlist[playlist_idx]
+                        self.tracks = []
+                        cap.release()
+                        cap = cv2.VideoCapture(current_source, cv2.CAP_FFMPEG)
+                        time.sleep(0.02)
+                        continue
                     with self.lock:
                         self.error = "Stream disconnected, retrying..."
                     break
@@ -693,52 +1065,74 @@ class StationWorker(threading.Thread):
                         _, snap_buf = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
                         self.latest_snapshot = snap_buf.tobytes()
 
-                # YOLO11 Person Inference
-                with self.model_pool.lock:
-                    results = self.model_pool.model.predict(
-                        frame,
-                        classes=[0],
-                        conf=0.35,
-                        verbose=False,
-                        device=DEVICE,
-                        imgsz=640
-                    )
-                scan_elapsed = (time.time() - t0) * 1000
+                ran_detect = False
+                if (now - last_detect_ts) >= detect_interval:
+                    ran_detect = True
+                    last_detect_ts = now
+                    last_scan_ms = self._detect_and_associate(frame, now, infer_imgsz)
 
-                detections = []
-                for r in results:
-                    if r.boxes is not None and len(r.boxes) > 0:
-                        xyxy = r.boxes.xyxy.cpu().numpy().astype(int)
-                        confs = r.boxes.conf.cpu().numpy()
-                        for box, conf in zip(xyxy, confs):
-                            detections.append((box, float(conf)))
+                self._step_tracks_and_publish(frame, w, h, now, t0, last_scan_ms, frame_times, update_motion=ran_detect)
 
-                # Track Association via IoU
-                matched_tracks = set()
-                matched_dets = set()
+                elapsed = time.time() - t0
+                if frame_delay > elapsed:
+                    time.sleep(frame_delay - elapsed)
 
-                for ti, tr in enumerate(self.tracks):
-                    best_iou = 0.0
-                    best_di = -1
-                    for di, (box, conf) in enumerate(detections):
-                        if di in matched_dets:
-                            continue
-                        iou = _iou(tr.bbox, box)
-                        if iou > 0.25 and iou > best_iou:
-                            best_iou = iou
-                            best_di = di
-                    if best_di >= 0:
-                        tr.update(detections[best_di][0], detections[best_di][1], now)
-                        matched_tracks.add(ti)
-                        matched_dets.add(best_di)
-                    else:
-                        tr.misses += 1
+            cap.release()
+            time.sleep(1.0)
 
-                for di, (box, conf) in enumerate(detections):
-                    if di not in matched_dets:
-                        new_tr = Track(self.next_track_id, box, conf, now)
-                        self.next_track_id += 1
-                        self.tracks.append(new_tr)
+    def _detect_and_associate(self, frame, now, infer_imgsz):
+        """Run YOLO person inference and associate detections to active tracks via IoU."""
+        t_inf = time.time()
+        with self.model_pool.lock:
+            results = self.model_pool.model.predict(
+                frame,
+                classes=[0],
+                conf=0.35,
+                verbose=False,
+                device=DEVICE,
+                imgsz=infer_imgsz
+            )
+        scan_ms = (time.time() - t_inf) * 1000
+
+        detections = []
+        for r in results:
+            if r.boxes is not None and len(r.boxes) > 0:
+                xyxy = r.boxes.xyxy.cpu().numpy().astype(int)
+                confs = r.boxes.conf.cpu().numpy()
+                kps_arr = None
+                if getattr(r, 'keypoints', None) is not None and getattr(r.keypoints, 'data', None) is not None:
+                    kps_arr = r.keypoints.data.cpu().numpy()
+                for idx, (box, conf) in enumerate(zip(xyxy, confs)):
+                    kp = kps_arr[idx] if (kps_arr is not None and idx < len(kps_arr)) else None
+                    detections.append((box, float(conf), kp))
+
+        matched_dets = set()
+        for tr in self.tracks:
+            best_iou = 0.0
+            best_di = -1
+            for di, (box, conf, kp) in enumerate(detections):
+                if di in matched_dets:
+                    continue
+                iou = _iou(tr.bbox, box)
+                if iou > 0.25 and iou > best_iou:
+                    best_iou = iou
+                    best_di = di
+            if best_di >= 0:
+                det_box, det_conf, det_kp = detections[best_di]
+                tr.update(det_box, det_conf, now, keypoints=det_kp)
+                matched_dets.add(best_di)
+            else:
+                tr.misses += 1
+
+        for di, (box, conf, kp) in enumerate(detections):
+            if di not in matched_dets:
+                new_tr = Track(self.next_track_id, box, conf, now, keypoints=kp)
+                self.next_track_id += 1
+                self.tracks.append(new_tr)
+
+        return scan_ms
+
+    def _step_tracks_and_publish(self, frame, w, h, now, t0, scan_elapsed, frame_times, update_motion=True):
 
                 with self.lock:
                     basin_poly = self.basin_zone
@@ -746,17 +1140,27 @@ class StationWorker(threading.Thread):
                     target_sec = self.target_wash_seconds
                     min_sec = self.min_attempt_seconds
 
+                sink_side = _infer_sink_side(basin_poly, corridor_poly)
+
                 # Process tracks & state changes
                 active_washing_duration = 0.0
                 active_washers = 0
                 active_is_compliant = False
                 active_corridor = 0
+                active_movements = []
 
                 for tr in self.tracks:
+                    dt_step = min(0.5, max(0.0, now - tr.last_tick_ts))
+                    tr.last_tick_ts = now
+
                     # Ground-contact foot position
                     foot_x = (tr.bbox[0] + tr.bbox[2]) / 2.0
                     foot_y = float(tr.bbox[3]) - 2.0
                     norm_pt = (foot_x / w, foot_y / h)
+                    box_h_norm = max(0.0, (tr.bbox[3] - tr.bbox[1]) / float(h))
+
+                    if update_motion and tr.misses == 0:
+                        tr.update_movement(norm_pt, box_h_norm, now)
 
                     in_basin = _point_in_norm_poly(norm_pt, basin_poly)
                     in_corridor = _point_in_norm_poly(norm_pt, corridor_poly)
@@ -767,65 +1171,138 @@ class StationWorker(threading.Thread):
                             # Just entered basin zone!
                             tr.in_basin = True
                             tr.basin_entry_time = now
+                            tr.zone_entry_pt = norm_pt
+                            tr.stationary_duration = 0.0
+                            tr.last_stationary_ts = None
+                            tr.active_wash_duration = 0.0
+                            tr.last_active_scrub_ts = None
+                            tr.prev_upper_roi = None
+                            tr.motion_ema = 0.0
+                            tr.kp_motion_ema = 0.0
                             tr.wash_duration = 0.0
                             tr.is_compliant = False
                             tr.logged_event = False
                         else:
-                            # Actively washing at basin!
-                            tr.wash_duration = max(0.0, now - tr.basin_entry_time)
+                            # Layer 0: Gate out walk-throughs (must be stationary at sink)
+                            if tr.misses == 0:
+                                is_stationary_now = (tr.movement_state == 'stationary')
+                                scrub_shift_grace = (
+                                    tr.last_stationary_ts is not None
+                                    and (now - tr.last_stationary_ts) <= 1.0
+                                    and tr.stationary_duration >= 1.0
+                                )
+                                if is_stationary_now:
+                                    tr.stationary_duration += dt_step
+                                    tr.last_stationary_ts = now
+                                elif scrub_shift_grace:
+                                    tr.stationary_duration += dt_step
+
+                                # Layer 1 + 2: Once stopped at sink, require sink-facing pose + upper-body scrub motion
+                                tr.update_upper_motion(frame, sink_side=sink_side)
+                                if tr.stationary_duration >= 1.0:
+                                    scrub_pause_grace = (
+                                        tr.last_active_scrub_ts is not None
+                                        and (now - tr.last_active_scrub_ts) <= 1.5
+                                        and tr.active_wash_duration >= 1.0
+                                    )
+                                    if tr.scrub_active:
+                                        tr.active_wash_duration += dt_step
+                                        tr.last_active_scrub_ts = now
+                                    elif scrub_pause_grace:
+                                        tr.active_wash_duration += dt_step
+
+                            tr.wash_duration = tr.active_wash_duration
 
                         if tr.wash_duration >= target_sec:
                             tr.is_compliant = True
 
-                        active_washers += 1
-                        active_washing_duration = max(active_washing_duration, tr.wash_duration)
-                        if tr.is_compliant:
-                            active_is_compliant = True
+                        # Only treat as an active sink washer once stopped >= 1.0s (not walk-through)
+                        if tr.stationary_duration >= 1.0 or tr.is_compliant:
+                            active_washers += 1
+                            active_washing_duration = max(active_washing_duration, tr.wash_duration)
+                            if tr.is_compliant:
+                                active_is_compliant = True
 
                     else:
                         # Person is outside basin zone
                         if tr.in_basin:
                             # Person just stepped away from basin!
                             tr.in_basin = False
-                            completed_duration = tr.wash_duration
+                            completed_wash = tr.active_wash_duration
+                            stood_duration = tr.stationary_duration
+                            total_zone_time = max(0.0, now - (tr.basin_entry_time or now))
+                            dir_label = tr.last_direction.replace('_', ' ')
 
                             if not tr.logged_event:
                                 tr.logged_event = True
-                                snap_filename = f"{self.config['id']}_{int(now)}.jpg"
-                                snap_path = SNAPSHOTS_DIR / snap_filename
-                                try:
-                                    cv2.imwrite(str(snap_path), frame)
-                                except Exception:
-                                    snap_filename = None
+                                if stood_duration >= min_sec or completed_wash >= target_sec:
+                                    snap_filename = f"{self.config['id']}_{int(now)}.jpg"
+                                    snap_path = SNAPSHOTS_DIR / snap_filename
+                                    try:
+                                        cv2.imwrite(str(snap_path), frame)
+                                    except Exception:
+                                        snap_filename = None
 
-                                if completed_duration >= target_sec:
-                                    # COMPLIANT HAND WASH!
-                                    self.store.log_event({
-                                        'station_id': self.config['id'],
-                                        'station_name': self.config['name'],
-                                        'event_type': 'compliant',
-                                        'severity': 'low',
-                                        'duration_seconds': completed_duration,
-                                        'target_seconds': target_sec,
-                                        'snapshot_filename': snap_filename,
-                                        'details': f"Full {int(completed_duration)}s antiseptic scrub completed (Target: {target_sec}s)"
-                                    })
-                                elif completed_duration >= min_sec:
-                                    # INCOMPLETE SCRUB
-                                    self.store.log_event({
-                                        'station_id': self.config['id'],
-                                        'station_name': self.config['name'],
-                                        'event_type': 'incomplete',
-                                        'severity': 'medium',
-                                        'duration_seconds': completed_duration,
-                                        'target_seconds': target_sec,
-                                        'snapshot_filename': snap_filename,
-                                        'details': f"Incomplete scrub: only {int(completed_duration)}s / {target_sec}s target"
-                                    })
+                                    if completed_wash >= target_sec:
+                                        # COMPLIANT HAND WASH!
+                                        self.store.log_event({
+                                            'station_id': self.config['id'],
+                                            'station_name': self.config['name'],
+                                            'event_type': 'compliant',
+                                            'severity': 'low',
+                                            'duration_seconds': completed_wash,
+                                            'target_seconds': target_sec,
+                                            'snapshot_filename': snap_filename,
+                                            'details': f"Full {int(completed_wash)}s active scrub verified (facing sink + arm motion; stood {int(stood_duration)}s)"
+                                        })
+                                    elif completed_wash < min_sec:
+                                        # STOOD AT SINK IDLE WITHOUT WASHING (anti-cheat catch!)
+                                        self.store.log_event({
+                                            'station_id': self.config['id'],
+                                            'station_name': self.config['name'],
+                                            'event_type': 'missed',
+                                            'severity': 'high',
+                                            'duration_seconds': completed_wash,
+                                            'target_seconds': target_sec,
+                                            'snapshot_filename': snap_filename,
+                                            'details': f"Stood at sink {int(stood_duration)}s with no wash motion (active {int(completed_wash)}s, {tr.wash_reason.replace('_', ' ')})"
+                                        })
+                                    else:
+                                        # INCOMPLETE SCRUB (actually scrubbed >= min_sec before leaving early)
+                                        self.store.log_event({
+                                            'station_id': self.config['id'],
+                                            'station_name': self.config['name'],
+                                            'event_type': 'incomplete',
+                                            'severity': 'medium',
+                                            'duration_seconds': completed_wash,
+                                            'target_seconds': target_sec,
+                                            'snapshot_filename': snap_filename,
+                                            'details': f"Active scrub {int(completed_wash)}s / {target_sec}s target (stood {int(stood_duration)}s), exited ({dir_label})"
+                                        })
+                                else:
+                                    print(
+                                        f"[PASS-THROUGH IGNORED] {self.config['id']} Track #{tr.track_id}: "
+                                        f"direction={tr.last_direction} zone_time={total_zone_time:.1f}s "
+                                        f"stationary={stood_duration:.1f}s (< {min_sec}s)"
+                                    )
 
                         tr.in_corridor = in_corridor
                         if in_corridor:
                             active_corridor += 1
+
+                    if tr.misses == 0:
+                        active_movements.append({
+                            'track_id': tr.track_id,
+                            'movement_state': tr.movement_state,
+                            'in_basin': tr.in_basin,
+                            'stationary_seconds': round(tr.stationary_duration, 1),
+                            'active_wash_seconds': round(tr.active_wash_duration, 1),
+                            'facing_sink': tr.facing_sink,
+                            'wash_posture': tr.wash_posture,
+                            'scrub_active': tr.scrub_active,
+                            'motion_score': round(tr.motion_ema, 2),
+                            'wash_reason': tr.wash_reason
+                        })
 
                 # Cleanup old dead tracks
                 self.tracks = [t for t in self.tracks if not t.is_dead(now, max_age_seconds=3.0)]
@@ -836,14 +1313,16 @@ class StationWorker(threading.Thread):
                 else:
                     status = 'idle'
 
-                # Render HUD
+                # Render HUD (resize to 720p max for smooth low-bandwidth streaming)
                 hud_frame = frame.copy()
                 self._render_hud(hud_frame, basin_poly, corridor_poly, self.tracks, status, active_washing_duration, target_sec)
+                if w > 1280:
+                    hud_frame = cv2.resize(hud_frame, (1280, 720), interpolation=cv2.INTER_AREA)
 
-                _, enc = cv2.imencode('.jpg', hud_frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
+                _, enc = cv2.imencode('.jpg', hud_frame, [cv2.IMWRITE_JPEG_QUALITY, 72])
                 jpeg_bytes = enc.tobytes()
 
-                frame_times.append(time.time() - t0)
+                frame_times.append(max(0.001, time.time() - t0))
                 fps = round(1.0 / (sum(frame_times) / len(frame_times)), 1) if frame_times else 0.0
 
                 with self.lock:
@@ -855,9 +1334,7 @@ class StationWorker(threading.Thread):
                     self.persons_at_basin = active_washers
                     self.persons_in_corridor = active_corridor
                     self.total_persons = len([t for t in self.tracks if t.misses == 0])
-
-            cap.release()
-            time.sleep(1.0)
+                    self.active_movements = active_movements
 
     def _render_hud(self, img, basin_poly, corridor_poly, tracks, status, wash_dur, target_sec):
         h, w = img.shape[:2]
@@ -888,35 +1365,77 @@ class StationWorker(threading.Thread):
             cy = min(h - 15, max(30, corridor_pts[0][1] + 28))
             cv2.putText(img, "ENTRY / CORRIDOR", (corridor_pts[0][0] + 8, cy), cv2.FONT_HERSHEY_DUPLEX, font_scale, COLOR_CORRIDOR, 1, cv2.LINE_AA)
 
-        # 3. Draw Track Bounding Boxes & Live Progress
+        # 3. Draw Track Bounding Boxes, Movement Direction & Live Progress
+        dir_text_map = {
+            'towards_camera': 'TOWARDS CAM',
+            'away_from_camera': 'AWAY FROM CAM',
+            'moving': 'MOVING',
+            'stationary': 'STATIONARY',
+            'initializing': 'TRACKING'
+        }
         for tr in tracks:
             if tr.misses > 0:
                 continue
             x1, y1, x2, y2 = tr.bbox
+            mv_label = dir_text_map.get(getattr(tr, 'movement_state', 'stationary'), 'TRACKING')
+
+            # Draw short floor-path breadcrumb trail
+            hist = list(getattr(tr, 'history', []))
+            if len(hist) >= 2:
+                trail_pts = [(int(pt[1] * w), int(pt[2] * h)) for pt in hist[-15:]]
+                for i in range(1, len(trail_pts)):
+                    cv2.line(img, trail_pts[i - 1], trail_pts[i], COLOR_CORRIDOR, 2, cv2.LINE_AA)
 
             if tr.in_basin:
+                # Draw upper-body arm skeleton (shoulders -> elbows -> wrists) inside sink zone
+                kps = getattr(tr, 'keypoints', None)
+                if kps is not None and len(kps) >= 13:
+                    skel_col = COLOR_COMPLIANT if tr.scrub_active else COLOR_MISSED
+                    for (a_i, b_i) in ((5, 6), (5, 7), (7, 9), (6, 8), (8, 10)):
+                        ka, kb = kps[a_i], kps[b_i]
+                        if ka[2] >= 0.25 and kb[2] >= 0.25:
+                            cv2.line(img, (int(ka[0]), int(ka[1])), (int(kb[0]), int(kb[1])), skel_col, 2, cv2.LINE_AA)
+                    for idx in (5, 6, 7, 8, 9, 10):
+                        kp = kps[idx]
+                        if kp[2] >= 0.25:
+                            cv2.circle(img, (int(kp[0]), int(kp[1])), 3, (255, 255, 255), -1, cv2.LINE_AA)
+
                 if tr.is_compliant:
                     color = COLOR_COMPLIANT
                     label = f"COMPLIANT: {int(tr.wash_duration)}s [OK]"
                     thick = 3
+                elif tr.stationary_duration >= 1.0:
+                    if tr.scrub_active:
+                        color = COLOR_WASHING
+                        pct = min(100, int((tr.wash_duration / target_sec) * 100))
+                        label = f"WASHING (ACTIVE): {int(tr.wash_duration)}s / {target_sec}s ({pct}%)"
+                    else:
+                        color = COLOR_MISSED
+                        reason_txt = {
+                            'not_facing_sink': 'NOT FACING SINK',
+                            'arms_down': 'ARMS DOWN (IDLE)',
+                            'idle_no_motion': 'IDLE - NO WASH MOTION',
+                        }.get(tr.wash_reason, 'IDLE AT SINK')
+                        label = f"{reason_txt} ({int(tr.wash_duration)}s/{target_sec}s PAUSED)"
+                    thick = 2
                 else:
-                    color = COLOR_WASHING
-                    pct = min(100, int((tr.wash_duration / target_sec) * 100))
-                    label = f"WASHING: {int(tr.wash_duration)}s / {target_sec}s ({pct}%)"
+                    color = COLOR_CORRIDOR
+                    label = f"PASSING ({mv_label})"
                     thick = 2
 
-                # Draw timer progress bar above head
-                bar_w = x2 - x1
-                bar_h = 7
-                bar_y = max(0, y1 - 18)
-                fill_w = int(bar_w * min(1.0, tr.wash_duration / target_sec))
-                cv2.rectangle(img, (x1, bar_y), (x2, bar_y + bar_h), (40, 40, 40), -1)
-                cv2.rectangle(img, (x1, bar_y), (x1 + fill_w, bar_y + bar_h), color, -1)
-                cv2.rectangle(img, (x1, bar_y), (x2, bar_y + bar_h), (255, 255, 255), 1)
+                # Draw timer progress bar above head only once stationary wash begins
+                if tr.stationary_duration >= 1.0 or tr.is_compliant:
+                    bar_w = x2 - x1
+                    bar_h = 7
+                    bar_y = max(0, y1 - 18)
+                    fill_w = int(bar_w * min(1.0, tr.wash_duration / target_sec))
+                    cv2.rectangle(img, (x1, bar_y), (x2, bar_y + bar_h), (40, 40, 40), -1)
+                    cv2.rectangle(img, (x1, bar_y), (x1 + fill_w, bar_y + bar_h), color, -1)
+                    cv2.rectangle(img, (x1, bar_y), (x2, bar_y + bar_h), (255, 255, 255), 1)
 
             else:
                 color = (140, 140, 140)
-                label = f"Person #{tr.track_id}"
+                label = f"#{tr.track_id} {mv_label}"
                 thick = 1
 
             cv2.rectangle(img, (x1, y1), (x2, y2), color, thick)
@@ -956,16 +1475,24 @@ class StationWorker(threading.Thread):
 class ModelPool:
     def __init__(self):
         self.lock = threading.Lock()
-        model_path = MODELS_DIR / 'yolo11n.pt'
-        if not model_path.exists():
-            model_path = ROOT / 'yolo11n.pt'
-        if not model_path.exists():
-            model_path = ROOT.parent.parent / 'medanta-hospital-counter-monitor' / 'backend' / 'models' / 'yolo11n.pt'
-        if not model_path.exists():
-            model_path = Path('yolo11n.pt')
-        print(f"Loading YOLO person detector from {model_path} on {DEVICE}...")
+        model_path = None
+        for cand in (
+            MODELS_DIR / 'yolo11n-pose.pt',
+            ROOT / 'yolo11n-pose.pt',
+            MODELS_DIR / 'yolo11n.pt',
+            ROOT / 'yolo11n.pt',
+            ROOT.parent.parent / 'medanta-hospital-counter-monitor' / 'backend' / 'models' / 'yolo11n.pt',
+            Path('yolo11n.pt'),
+        ):
+            if cand.exists():
+                model_path = cand
+                break
+        if model_path is None:
+            model_path = Path('yolo11n-pose.pt')
+        print(f"Loading YOLO person/pose detector from {model_path} on {DEVICE}...")
         self.model = YOLO(str(model_path))
-        print("YOLO person detector loaded successfully for Handwash Monitor!")
+        self.has_pose = ('pose' in str(model_path).lower())
+        print(f"YOLO detector loaded successfully (pose={self.has_pose}) for Handwash Monitor!")
 
 
 # ── Server State & Manager ───────────────────────────────────────────────────
@@ -993,6 +1520,68 @@ class HandwashServer:
             # Trends and timeline are dynamically derived from real handwash_events
             pass
 
+    def get_feed_mode(self):
+        global CURRENT_FEED_MODE
+        return CURRENT_FEED_MODE
+
+    def set_feed_mode(self, mode=None):
+        global CURRENT_FEED_MODE, DB_PATH
+        if not mode:
+            mode = 'demo' if CURRENT_FEED_MODE == 'live' else 'live'
+        mode = 'demo' if str(mode).lower() == 'demo' else 'live'
+        
+        if mode == CURRENT_FEED_MODE:
+            return {'ok': True, 'mode': mode, 'active_db': os.path.basename(str(DB_PATH))}
+            
+        print(f"[HANDWASH TRACKER] Switching feed mode: {CURRENT_FEED_MODE} -> {mode}")
+        CURRENT_FEED_MODE = mode
+        
+        try:
+            with open(MODE_STATE_FILE, 'w') as f:
+                json.dump({'mode': mode}, f)
+        except Exception:
+            pass
+            
+        # Stop existing workers
+        with self.lock:
+            for sid, w in list(self.workers.items()):
+                w.stop()
+            self.workers.clear()
+
+        if mode == 'demo':
+            DB_PATH = DEMO_DB_PATH
+            new_store = Store(DEMO_DB_PATH)
+            # Sync user-drawn zones and settings from live store into demo store
+            try:
+                for ls in self.store.get_stations():
+                    sid = ls['id']
+                    ds = next((s for s in new_store.get_stations() if s['id'] == sid), None)
+                    if ds:
+                        ds['basin_zone'] = ls['basin_zone']
+                        ds['corridor_zone'] = ls['corridor_zone']
+                        ds['target_wash_seconds'] = ls.get('target_wash_seconds', 20)
+                        ds['min_attempt_seconds'] = ls.get('min_attempt_seconds', 3.0)
+                        new_store.save_station(ds)
+                    else:
+                        new_store.save_station(ls)
+            except Exception as e:
+                print("Handwash zone sync note:", e)
+            self.store = new_store
+        else:
+            DB_PATH = LIVE_DB_PATH
+            new_store = Store(LIVE_DB_PATH)
+            self.store = new_store
+
+        # Start fresh workers
+        with self.lock:
+            stations = self.store.get_stations()
+            for st in stations:
+                worker = StationWorker(st, self.store, self.model_pool)
+                self.workers[st['id']] = worker
+                worker.start()
+
+        return {'ok': True, 'mode': mode, 'active_db': os.path.basename(str(DB_PATH))}
+
     def get_state(self, station_id=None, time_range='today'):
         with self.lock:
             worker_states = {}
@@ -1006,6 +1595,7 @@ class HandwashServer:
                         'persons_at_basin': w.persons_at_basin,
                         'persons_in_corridor': getattr(w, 'persons_in_corridor', 0),
                         'total_persons': getattr(w, 'total_persons', 0),
+                        'movements': list(getattr(w, 'active_movements', [])),
                         'error': w.error,
                         'has_stream': w.latest_jpeg is not None
                     }
@@ -1095,6 +1685,19 @@ class HandwashRequestHandler(BaseHTTPRequestHandler):
         path = parsed.path
         query = parse_qs(parsed.query)
 
+        # 0. Feed Source API
+        if path in ('/api/feed-source', '/feed-source'):
+            data = json.dumps({
+                'mode': GLOBAL_SERVER.get_feed_mode(),
+                'active_db': os.path.basename(str(DB_PATH))
+            }).encode('utf-8')
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_cors()
+            self.end_headers()
+            self.wfile.write(data)
+            return
+
         # 1. State API
         if path == '/api/state':
             sid = query.get('station_id', [None])[0]
@@ -1168,29 +1771,38 @@ class HandwashRequestHandler(BaseHTTPRequestHandler):
         if path.startswith('/devices/') and path.endswith('/stream.mjpg'):
             parts = path.split('/')
             station_id = parts[2]
-            worker = GLOBAL_SERVER.workers.get(station_id)
-            if not worker:
+            if station_id not in GLOBAL_SERVER.workers:
                 self.send_response(404)
                 self.end_headers()
                 return
 
             self.send_response(200)
             self.send_header('Content-Type', 'multipart/x-mixed-replace; boundary=frame')
+            self.send_header('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0')
+            self.send_header('Pragma', 'no-cache')
             self.send_cors()
             self.end_headers()
 
+            last_sent = None
             while GLOBAL_SERVER.running:
+                worker = GLOBAL_SERVER.workers.get(station_id)
+                if worker is None:
+                    time.sleep(0.1)
+                    continue
                 with worker.lock:
                     jpeg = worker.latest_jpeg
-                if jpeg is not None:
+                if jpeg is not None and jpeg is not last_sent:
                     try:
                         self.wfile.write(b"--frame\r\n")
-                        self.wfile.write(b"Content-Type: image/jpeg\r\n\r\n")
+                        self.wfile.write(b"Content-Type: image/jpeg\r\n")
+                        self.wfile.write(f"Content-Length: {len(jpeg)}\r\n\r\n".encode('ascii'))
                         self.wfile.write(jpeg)
                         self.wfile.write(b"\r\n")
+                        self.wfile.flush()
+                        last_sent = jpeg
                     except Exception:
                         break
-                time.sleep(0.08)
+                time.sleep(0.05)
             return
 
         # 7. Device Snapshot: /devices/<station_id>/snapshot.jpg
@@ -1283,6 +1895,19 @@ class HandwashRequestHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         parsed = urlparse(self.path)
         path = parsed.path
+
+        # Feed Source Toggle API
+        if path in ('/api/feed-source', '/feed-source', '/api/feed-source/toggle', '/feed-source/toggle'):
+            length = int(self.headers.get('Content-Length', 0))
+            body = self.rfile.read(length).decode('utf-8') if length > 0 else '{}'
+            data = json.loads(body) if body else {}
+            res = GLOBAL_SERVER.set_feed_mode(data.get('mode'))
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_cors()
+            self.end_headers()
+            self.wfile.write(json.dumps(res).encode('utf-8'))
+            return
 
         # Add station: /api/stations
         if path == '/api/stations':
