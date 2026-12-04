@@ -932,6 +932,7 @@ class StationWorker(threading.Thread):
 
         self.latest_jpeg = None
         self.latest_snapshot = None
+        self._last_mjpeg_ts = 0.0
         self.fps = 0.0
         self.scan_ms = 0.0
         self.error = None
@@ -1313,20 +1314,24 @@ class StationWorker(threading.Thread):
                 else:
                     status = 'idle'
 
-                # Render HUD (resize to 720p max for smooth low-bandwidth streaming)
-                hud_frame = frame.copy()
-                self._render_hud(hud_frame, basin_poly, corridor_poly, self.tracks, status, active_washing_duration, target_sec)
-                if w > 1280:
-                    hud_frame = cv2.resize(hud_frame, (1280, 720), interpolation=cv2.INTER_AREA)
+                # Render HUD lazily: skip draw/resize/JPEG encode when no dashboard viewer is watching
+                need_hud = (self.latest_jpeg is None) or ((now - getattr(self, '_last_mjpeg_ts', 0.0)) < 5.0)
+                jpeg_bytes = None
+                if need_hud:
+                    hud_frame = frame.copy()
+                    self._render_hud(hud_frame, basin_poly, corridor_poly, self.tracks, status, active_washing_duration, target_sec)
+                    if w > 1280:
+                        hud_frame = cv2.resize(hud_frame, (1280, 720), interpolation=cv2.INTER_AREA)
 
-                _, enc = cv2.imencode('.jpg', hud_frame, [cv2.IMWRITE_JPEG_QUALITY, 72])
-                jpeg_bytes = enc.tobytes()
+                    _, enc = cv2.imencode('.jpg', hud_frame, [cv2.IMWRITE_JPEG_QUALITY, 72])
+                    jpeg_bytes = enc.tobytes()
 
                 frame_times.append(max(0.001, time.time() - t0))
                 fps = round(1.0 / (sum(frame_times) / len(frame_times)), 1) if frame_times else 0.0
 
                 with self.lock:
-                    self.latest_jpeg = jpeg_bytes
+                    if jpeg_bytes is not None:
+                        self.latest_jpeg = jpeg_bytes
                     self.fps = fps
                     self.scan_ms = round(scan_elapsed, 1)
                     self.station_status = status
@@ -1789,6 +1794,7 @@ class HandwashRequestHandler(BaseHTTPRequestHandler):
                 if worker is None:
                     time.sleep(0.1)
                     continue
+                worker._last_mjpeg_ts = time.time()
                 with worker.lock:
                     jpeg = worker.latest_jpeg
                 if jpeg is not None and jpeg is not last_sent:
@@ -1816,6 +1822,8 @@ class HandwashRequestHandler(BaseHTTPRequestHandler):
                 return
 
             is_raw = 'raw' in query
+            if not is_raw:
+                worker._last_mjpeg_ts = time.time()
             with worker.lock:
                 if is_raw:
                     snap = worker.latest_snapshot or worker.latest_jpeg
