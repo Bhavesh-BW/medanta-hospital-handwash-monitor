@@ -249,6 +249,7 @@ class Track:
         self.basin_entry_time = None
         self.zone_entry_pt = None
         self.stationary_duration = 0.0
+        self.facing_sink_duration = 0.0
         self.last_stationary_ts = None
         self.active_wash_duration = 0.0
         self.last_active_scrub_ts = None
@@ -271,29 +272,59 @@ class Track:
         self.misses = 0
 
     def evaluate_pose_for_wash(self, sink_side='left'):
-        """Layer 1: Verify person is oriented toward the sink and elbows/arms are in wash posture."""
+        """Layer 1: Strictly verify person is facing the sink, hands on sink side, and arms in wash posture."""
         kps = self.keypoints
         x1, y1, x2, y2 = self.bbox
+        bw = max(1.0, float(x2 - x1))
         bh = max(1.0, float(y2 - y1))
 
         if kps is None or len(kps) < 13:
-            self.facing_sink = True
-            self.wash_posture = True
+            self.facing_sink = False
+            self.wash_posture = False
             return self.facing_sink, self.wash_posture
 
-        # 1) Sink-facing / torso orientation check
-        nose = kps[0]
-        l_sho, r_sho = kps[5], kps[6]
-        facing = True
+        nose, le, re, lear, rear, l_sho, r_sho = [kps[i] for i in range(7)]
+        l_wri, r_wri, l_hip, r_hip = kps[9], kps[10], kps[11], kps[12]
+
+        # 1) Strict sink-facing / torso + head + sink-side arm orientation check
+        facing = False
         if l_sho[2] >= 0.25 and r_sho[2] >= 0.25:
+            sink_dir = -1.0 if sink_side == 'left' else 1.0
             sho_cx = 0.5 * (float(l_sho[0]) + float(r_sho[0]))
-            sho_w = abs(float(l_sho[0]) - float(r_sho[0]))
-            if nose[2] >= 0.30 and sho_w > 8.0:
-                # If nose is visibly turned toward the corridor side (away from sink), reject
-                if sink_side == 'left' and float(nose[0]) > sho_cx + 0.18 * sho_w:
-                    facing = False
-                elif sink_side == 'right' and float(nose[0]) < sho_cx - 0.18 * sho_w:
-                    facing = False
+            hip_cx = 0.5 * (float(l_hip[0]) + float(r_hip[0])) if (l_hip[2] >= 0.20 and r_hip[2] >= 0.20) else sho_cx
+            torso_cx = 0.5 * (sho_cx + hip_cx)
+            sho_w_bw = abs(float(l_sho[0]) - float(r_sho[0])) / bw
+
+            # Collect sink-side reach from wrists (or elbows if wrists occluded)
+            arm_pts = [
+                sink_dir * (float(wk[0]) - torso_cx) / bw
+                for wk in (l_wri, r_wri) if wk[2] >= 0.25
+            ]
+            if not arm_pts:
+                arm_pts = [
+                    sink_dir * (float(ek[0]) - torso_cx) / bw
+                    for ek in (kps[7], kps[8]) if ek[2] >= 0.25
+                ]
+            arms_on_sink_side = (not arm_pts) or (max(arm_pts) >= 0.04 and (sum(arm_pts) / len(arm_pts)) >= -0.10)
+
+            # Reject flat front-facing / back-facing corridor stance (wide shoulders square to hallway)
+            if sho_w_bw <= 0.36 and arms_on_sink_side:
+                head_pts_x = [float(kp[0]) for kp in (nose, le, re) if kp[2] >= 0.25]
+                # Sideways profile with surgical cap/mask on far sink: allow faint nose/eye when near-ear + arms confirm sink direction
+                if not head_pts_x and sho_w_bw <= 0.30 and arm_pts and max(arm_pts) >= 0.05:
+                    near_ear = lear if sink_side == 'left' else rear
+                    far_ear = rear if sink_side == 'left' else lear
+                    if float(near_ear[2]) >= float(far_ear[2]) + 0.20:
+                        head_pts_x = [float(kp[0]) for kp in (nose, le, re) if kp[2] >= 0.15]
+
+                if head_pts_x:
+                    head_mean_x = sum(head_pts_x) / len(head_pts_x)
+                    head_shift = sink_dir * (head_mean_x - torso_cx) / bw
+                    nose_shift = sink_dir * (float(nose[0]) - torso_cx) / bw if nose[2] >= 0.15 else head_shift
+                    both_eyes_clear = (le[2] >= 0.35 and re[2] >= 0.35)
+                    looking_straight_cam = both_eyes_clear and sho_w_bw > 0.28 and head_shift < 0.08
+                    if not looking_straight_cam and head_shift >= 0.03 and nose_shift >= 0.02:
+                        facing = True
 
         # 2) Wash posture check: bent elbow or forearm/elbow raised forward (not hanging straight down)
         posture_ok = False
@@ -318,7 +349,7 @@ class Track:
                     break
 
         if not has_arm_kps:
-            posture_ok = True
+            posture_ok = False
 
         self.facing_sink = facing
         self.wash_posture = posture_ok
@@ -367,12 +398,12 @@ class Track:
         if not facing:
             self.scrub_active = False
             self.wash_reason = 'not_facing_sink'
+        elif not posture_ok:
+            self.scrub_active = False
+            self.wash_reason = 'arms_down'
         elif not has_motion:
             self.scrub_active = False
             self.wash_reason = 'idle_no_motion'
-        elif not posture_ok and self.motion_ema < 5.5:
-            self.scrub_active = False
-            self.wash_reason = 'arms_down'
         else:
             self.scrub_active = True
             self.wash_reason = 'active_scrub'
@@ -611,22 +642,36 @@ class Store:
             conn.commit()
             conn.close()
 
-    def get_events(self, limit=100, station_id=None, time_range='today'):
+    def get_events(self, limit=100, offset=0, station_id=None, time_range='today', include_total=False):
+        limit = max(1, min(200, int(limit or 100)))
+        offset = max(0, int(offset or 0))
         with self.lock:
             conn = self._get_conn()
             cur = conn.cursor()
             start_ts, end_ts = _get_time_window(time_range)
 
             if station_id and station_id != 'all':
+                if include_total:
+                    cur.execute(
+                        'SELECT COUNT(*) FROM handwash_events WHERE timestamp >= ? AND timestamp <= ? AND station_id = ?',
+                        (start_ts, end_ts, station_id)
+                    )
+                    total = cur.fetchone()[0] or 0
                 cur.execute('''
                     SELECT id, timestamp, station_id, station_name, event_type, severity, duration_seconds, target_seconds, snapshot_filename, details
-                    FROM handwash_events WHERE timestamp >= ? AND timestamp <= ? AND station_id = ? ORDER BY timestamp DESC LIMIT ?
-                ''', (start_ts, end_ts, station_id, limit))
+                    FROM handwash_events WHERE timestamp >= ? AND timestamp <= ? AND station_id = ? ORDER BY timestamp DESC LIMIT ? OFFSET ?
+                ''', (start_ts, end_ts, station_id, limit, offset))
             else:
+                if include_total:
+                    cur.execute(
+                        'SELECT COUNT(*) FROM handwash_events WHERE timestamp >= ? AND timestamp <= ?',
+                        (start_ts, end_ts)
+                    )
+                    total = cur.fetchone()[0] or 0
                 cur.execute('''
                     SELECT id, timestamp, station_id, station_name, event_type, severity, duration_seconds, target_seconds, snapshot_filename, details
-                    FROM handwash_events WHERE timestamp >= ? AND timestamp <= ? ORDER BY timestamp DESC LIMIT ?
-                ''', (start_ts, end_ts, limit))
+                    FROM handwash_events WHERE timestamp >= ? AND timestamp <= ? ORDER BY timestamp DESC LIMIT ? OFFSET ?
+                ''', (start_ts, end_ts, limit, offset))
             rows = cur.fetchall()
             conn.close()
             events = []
@@ -645,6 +690,8 @@ class Store:
                     'snapshot_filename': r[8],
                     'details': r[9]
                 })
+            if include_total:
+                return {'events': events, 'total': total, 'limit': limit, 'offset': offset}
             return events
 
     def clear_events(self):
@@ -1174,6 +1221,7 @@ class StationWorker(threading.Thread):
                             tr.basin_entry_time = now
                             tr.zone_entry_pt = norm_pt
                             tr.stationary_duration = 0.0
+                            tr.facing_sink_duration = 0.0
                             tr.last_stationary_ts = None
                             tr.active_wash_duration = 0.0
                             tr.last_active_scrub_ts = None
@@ -1200,11 +1248,14 @@ class StationWorker(threading.Thread):
 
                                 # Layer 1 + 2: Once stopped at sink, require sink-facing pose + upper-body scrub motion
                                 tr.update_upper_motion(frame, sink_side=sink_side)
+                                if tr.facing_sink and (is_stationary_now or scrub_shift_grace):
+                                    tr.facing_sink_duration += dt_step
                                 if tr.stationary_duration >= 1.0:
                                     scrub_pause_grace = (
                                         tr.last_active_scrub_ts is not None
                                         and (now - tr.last_active_scrub_ts) <= 1.5
                                         and tr.active_wash_duration >= 1.0
+                                        and tr.facing_sink
                                     )
                                     if tr.scrub_active:
                                         tr.active_wash_duration += dt_step
@@ -1217,8 +1268,8 @@ class StationWorker(threading.Thread):
                         if tr.wash_duration >= target_sec:
                             tr.is_compliant = True
 
-                        # Only treat as an active sink washer once stopped >= 1.0s (not walk-through)
-                        if tr.stationary_duration >= 1.0 or tr.is_compliant:
+                        # Strict rule: treat as active hand hygiene ONLY once facing sink AND wash motion has started
+                        if tr.active_wash_duration > 0.0 or (tr.stationary_duration >= 1.0 and tr.scrub_active) or tr.is_compliant:
                             active_washers += 1
                             active_washing_duration = max(active_washing_duration, tr.wash_duration)
                             if tr.is_compliant:
@@ -1231,60 +1282,71 @@ class StationWorker(threading.Thread):
                             tr.in_basin = False
                             completed_wash = tr.active_wash_duration
                             stood_duration = tr.stationary_duration
+                            faced_duration = tr.facing_sink_duration
                             total_zone_time = max(0.0, now - (tr.basin_entry_time or now))
                             dir_label = tr.last_direction.replace('_', ' ')
 
                             if not tr.logged_event:
                                 tr.logged_event = True
-                                if stood_duration >= min_sec or completed_wash >= target_sec:
+                                if completed_wash >= target_sec:
                                     snap_filename = f"{self.config['id']}_{int(now)}.jpg"
                                     snap_path = SNAPSHOTS_DIR / snap_filename
                                     try:
                                         cv2.imwrite(str(snap_path), frame)
                                     except Exception:
                                         snap_filename = None
-
-                                    if completed_wash >= target_sec:
-                                        # COMPLIANT HAND WASH!
-                                        self.store.log_event({
-                                            'station_id': self.config['id'],
-                                            'station_name': self.config['name'],
-                                            'event_type': 'compliant',
-                                            'severity': 'low',
-                                            'duration_seconds': completed_wash,
-                                            'target_seconds': target_sec,
-                                            'snapshot_filename': snap_filename,
-                                            'details': f"Full {int(completed_wash)}s active scrub verified (facing sink + arm motion; stood {int(stood_duration)}s)"
-                                        })
-                                    elif completed_wash < min_sec:
-                                        # STOOD AT SINK IDLE WITHOUT WASHING (anti-cheat catch!)
-                                        self.store.log_event({
-                                            'station_id': self.config['id'],
-                                            'station_name': self.config['name'],
-                                            'event_type': 'missed',
-                                            'severity': 'high',
-                                            'duration_seconds': completed_wash,
-                                            'target_seconds': target_sec,
-                                            'snapshot_filename': snap_filename,
-                                            'details': f"Stood at sink {int(stood_duration)}s with no wash motion (active {int(completed_wash)}s, {tr.wash_reason.replace('_', ' ')})"
-                                        })
-                                    else:
-                                        # INCOMPLETE SCRUB (actually scrubbed >= min_sec before leaving early)
-                                        self.store.log_event({
-                                            'station_id': self.config['id'],
-                                            'station_name': self.config['name'],
-                                            'event_type': 'incomplete',
-                                            'severity': 'medium',
-                                            'duration_seconds': completed_wash,
-                                            'target_seconds': target_sec,
-                                            'snapshot_filename': snap_filename,
-                                            'details': f"Active scrub {int(completed_wash)}s / {target_sec}s target (stood {int(stood_duration)}s), exited ({dir_label})"
-                                        })
+                                    # COMPLIANT HAND WASH!
+                                    self.store.log_event({
+                                        'station_id': self.config['id'],
+                                        'station_name': self.config['name'],
+                                        'event_type': 'compliant',
+                                        'severity': 'low',
+                                        'duration_seconds': completed_wash,
+                                        'target_seconds': target_sec,
+                                        'snapshot_filename': snap_filename,
+                                        'details': f"Full {int(completed_wash)}s active scrub verified (facing sink + arm motion; stood {int(stood_duration)}s)"
+                                    })
+                                elif completed_wash >= min_sec:
+                                    snap_filename = f"{self.config['id']}_{int(now)}.jpg"
+                                    snap_path = SNAPSHOTS_DIR / snap_filename
+                                    try:
+                                        cv2.imwrite(str(snap_path), frame)
+                                    except Exception:
+                                        snap_filename = None
+                                    # INCOMPLETE SCRUB (started facing sink + scrub motion >= min_sec, left early)
+                                    self.store.log_event({
+                                        'station_id': self.config['id'],
+                                        'station_name': self.config['name'],
+                                        'event_type': 'incomplete',
+                                        'severity': 'medium',
+                                        'duration_seconds': completed_wash,
+                                        'target_seconds': target_sec,
+                                        'snapshot_filename': snap_filename,
+                                        'details': f"Active scrub {int(completed_wash)}s / {target_sec}s target (stood {int(stood_duration)}s), exited ({dir_label})"
+                                    })
+                                elif faced_duration >= min_sec:
+                                    snap_filename = f"{self.config['id']}_{int(now)}.jpg"
+                                    snap_path = SNAPSHOTS_DIR / snap_filename
+                                    try:
+                                        cv2.imwrite(str(snap_path), frame)
+                                    except Exception:
+                                        snap_filename = None
+                                    # STOOD FACING SINK IDLE WITHOUT WASHING (anti-cheat catch)
+                                    self.store.log_event({
+                                        'station_id': self.config['id'],
+                                        'station_name': self.config['name'],
+                                        'event_type': 'missed',
+                                        'severity': 'high',
+                                        'duration_seconds': completed_wash,
+                                        'target_seconds': target_sec,
+                                        'snapshot_filename': snap_filename,
+                                        'details': f"Faced sink {int(faced_duration)}s with no wash motion (active {int(completed_wash)}s, {tr.wash_reason.replace('_', ' ')})"
+                                    })
                                 else:
                                     print(
-                                        f"[PASS-THROUGH IGNORED] {self.config['id']} Track #{tr.track_id}: "
+                                        f"[NON-HYGIENE STAND/PASS IGNORED] {self.config['id']} Track #{tr.track_id}: "
                                         f"direction={tr.last_direction} zone_time={total_zone_time:.1f}s "
-                                        f"stationary={stood_duration:.1f}s (< {min_sec}s)"
+                                        f"stationary={stood_duration:.1f}s faced_sink={faced_duration:.1f}s (< {min_sec}s)"
                                     )
 
                         tr.in_corridor = in_corridor
@@ -1414,6 +1476,11 @@ class StationWorker(threading.Thread):
                         color = COLOR_WASHING
                         pct = min(100, int((tr.wash_duration / target_sec) * 100))
                         label = f"WASHING (ACTIVE): {int(tr.wash_duration)}s / {target_sec}s ({pct}%)"
+                        thick = 2
+                    elif not tr.facing_sink and tr.wash_duration <= 0.0:
+                        color = (140, 140, 140)
+                        label = "IN ZONE - NOT FACING SINK"
+                        thick = 1
                     else:
                         color = COLOR_MISSED
                         reason_txt = {
@@ -1422,14 +1489,14 @@ class StationWorker(threading.Thread):
                             'idle_no_motion': 'IDLE - NO WASH MOTION',
                         }.get(tr.wash_reason, 'IDLE AT SINK')
                         label = f"{reason_txt} ({int(tr.wash_duration)}s/{target_sec}s PAUSED)"
-                    thick = 2
+                        thick = 2
                 else:
                     color = COLOR_CORRIDOR
                     label = f"PASSING ({mv_label})"
                     thick = 2
 
-                # Draw timer progress bar above head only once stationary wash begins
-                if tr.stationary_duration >= 1.0 or tr.is_compliant:
+                # Draw timer progress bar above head only once hand hygiene wash starts
+                if tr.active_wash_duration > 0.0 or tr.is_compliant:
                     bar_w = x2 - x1
                     bar_h = 7
                     bar_y = max(0, y1 - 18)
@@ -1744,10 +1811,14 @@ class HandwashRequestHandler(BaseHTTPRequestHandler):
         # 4. Events API
         if path == '/api/events':
             limit = int(query.get('limit', [100])[0])
+            offset = int(query.get('offset', [0])[0])
             sid = query.get('station_id', ['all'])[0]
             tr = query.get('time_range', ['today'])[0]
-            events = GLOBAL_SERVER.store.get_events(limit=limit, station_id=sid, time_range=tr)
-            data = json.dumps(events).encode('utf-8')
+            paginated = query.get('paginated', ['0'])[0] in ('1', 'true', 'True') or ('offset' in query)
+            payload = GLOBAL_SERVER.store.get_events(
+                limit=limit, offset=offset, station_id=sid, time_range=tr, include_total=paginated
+            )
+            data = json.dumps(payload).encode('utf-8')
             self.send_response(200)
             self.send_header('Content-Type', 'application/json')
             self.send_cors()

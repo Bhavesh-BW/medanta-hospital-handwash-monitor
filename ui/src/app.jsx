@@ -10,6 +10,9 @@ export default function App() {
   const [trends, setTrends] = useState({ points: [], hourly: [], timeline: [] });
   const [trendViewMode, setTrendViewMode] = useState('curve'); // 'curve' | 'timeline' | 'hourly'
   const [events, setEvents] = useState([]);
+  const [eventsTotal, setEventsTotal] = useState(0);
+  const [eventsPage, setEventsPage] = useState(1);
+  const EVENTS_PAGE_SIZE = 10;
   const [eventFilter, setEventFilter] = useState('all');
   const [bigScreenStation, setBigScreenStation] = useState(null);
   const [activeZoneType, setActiveZoneType] = useState('basin_zone'); // 'basin_zone' | 'corridor_zone'
@@ -59,13 +62,29 @@ export default function App() {
     }
   };
 
-  // Fetch events
-  const fetchEvents = async () => {
+  // Fetch events (paginated to keep DOM & payload light)
+  const fetchEvents = async (page = eventsPage, filterVal = eventFilter) => {
     try {
-      const res = await fetch(`${API_BASE}/api/events?station_id=${selectedStationId}&time_range=${timeRange}&limit=100`);
+      const targetStation = filterVal !== 'all' ? filterVal : selectedStationId;
+      const offset = Math.max(0, (page - 1) * EVENTS_PAGE_SIZE);
+      const res = await fetch(
+        `${API_BASE}/api/events?station_id=${encodeURIComponent(targetStation)}&time_range=${encodeURIComponent(timeRange)}&limit=${EVENTS_PAGE_SIZE}&offset=${offset}&paginated=1`
+      );
       if (res.ok) {
         const data = await res.json();
-        setEvents(data);
+        if (Array.isArray(data)) {
+          setEvents(data);
+          setEventsTotal(data.length);
+        } else {
+          const list = Array.isArray(data?.events) ? data.events : [];
+          const total = Number(data?.total ?? list.length);
+          const totalPages = Math.max(1, Math.ceil(total / EVENTS_PAGE_SIZE));
+          setEvents(list);
+          setEventsTotal(total);
+          if (page > totalPages) {
+            setEventsPage(totalPages);
+          }
+        }
       }
     } catch (e) {
       console.error("Failed to fetch events:", e);
@@ -73,17 +92,27 @@ export default function App() {
   };
 
   useEffect(() => {
+    setEventsPage(1);
+  }, [selectedStationId, timeRange, eventFilter]);
+
+  useEffect(() => {
     fetchState();
     fetchTrends();
-    fetchEvents();
 
     const interval = setInterval(() => {
       fetchState();
       fetchTrends();
-      fetchEvents();
     }, 2500);
     return () => clearInterval(interval);
   }, [selectedStationId, timeRange]);
+
+  useEffect(() => {
+    fetchEvents(eventsPage, eventFilter);
+    const interval = setInterval(() => {
+      fetchEvents(eventsPage, eventFilter);
+    }, 2500);
+    return () => clearInterval(interval);
+  }, [selectedStationId, timeRange, eventsPage, eventFilter]);
 
   const selectedStation = stations.find(s => s.id === selectedStationId) || stations[0] || {
     id: 'cathlab_scrub',
@@ -194,8 +223,9 @@ export default function App() {
       if (res.ok && data.mode) {
         setFeedSource(data.mode);
         setTimeout(() => setStreamEpoch((v) => v + 1), 350);
+        setEventsPage(1);
         fetchState();
-        fetchEvents();
+        fetchEvents(1, eventFilter);
       }
     } catch (e) {
       console.error("Toggle feed source error:", e);
@@ -208,6 +238,8 @@ export default function App() {
       const res = await fetch(`${API_BASE}/api/events`, { method: 'DELETE' });
       if (res.ok) {
         setEvents([]);
+        setEventsTotal(0);
+        setEventsPage(1);
       }
     } catch (e) {
       console.error("Failed to clear events:", e);
@@ -1075,10 +1107,13 @@ export default function App() {
               <span style={{ color: '#64748b', fontWeight: 600 }}>Filter:</span>
               <select
                 value={eventFilter}
-                onChange={(e) => setEventFilter(e.target.value)}
+                onChange={(e) => {
+                  setEventFilter(e.target.value);
+                  setEventsPage(1);
+                }}
                 style={{ padding: '4px 8px', borderRadius: 6, border: '1px solid #cbd5e1', fontSize: 12, background: 'white', fontWeight: 600, color: '#1e293b' }}
               >
-                <option value="all">All Stations ({events.length})</option>
+                <option value="all">All Stations ({eventsTotal})</option>
                 {stations.map(s => (
                   <option key={s.id} value={s.id}>{s.name}</option>
                 ))}
@@ -1108,16 +1143,14 @@ export default function App() {
             </tr>
           </thead>
           <tbody>
-            {events.filter(ev => eventFilter === 'all' || ev.station_id === eventFilter).length === 0 ? (
+            {events.length === 0 ? (
               <tr>
                 <td colSpan="7" style={{ textAlign: 'center', color: '#94a3b8', padding: 22 }}>
                   No hand hygiene events logged for this filter. Monitoring live streams...
                 </td>
               </tr>
             ) : (
-              events
-                .filter(ev => eventFilter === 'all' || ev.station_id === eventFilter)
-                .map((ev) => (
+              events.map((ev) => (
                   <tr key={ev.id}>
                     <td style={{ fontFamily: 'monospace', fontSize: 12 }}>
                       {ev.date ? <span style={{ color: '#64748b', marginRight: 5, fontSize: 11 }}>{ev.date}</span> : null}
@@ -1168,6 +1201,42 @@ export default function App() {
             )}
           </tbody>
         </table>
+
+        {(() => {
+          const totalPages = Math.max(1, Math.ceil(eventsTotal / EVENTS_PAGE_SIZE));
+          const startIdx = eventsTotal === 0 ? 0 : (eventsPage - 1) * EVENTS_PAGE_SIZE + 1;
+          const endIdx = Math.min(eventsTotal, eventsPage * EVENTS_PAGE_SIZE);
+          return (
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 12, paddingTop: 10, borderTop: '1px solid #e2e8f0', flexWrap: 'wrap', gap: 10, fontSize: 12, color: '#64748b' }}>
+              <span>
+                {eventsTotal === 0 ? 'Showing 0 events' : `Showing ${startIdx}–${endIdx} of ${eventsTotal} events (${EVENTS_PAGE_SIZE} per page)`}
+              </span>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  disabled={eventsPage <= 1}
+                  onClick={() => setEventsPage((p) => Math.max(1, p - 1))}
+                  style={{ fontSize: 11.5, padding: '4px 10px', opacity: eventsPage <= 1 ? 0.5 : 1, cursor: eventsPage <= 1 ? 'not-allowed' : 'pointer' }}
+                >
+                  ← Prev
+                </button>
+                <span style={{ fontWeight: 700, color: '#1e293b', minWidth: 82, textAlign: 'center' }}>
+                  Page {Math.min(eventsPage, totalPages)} / {totalPages}
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  disabled={eventsPage >= totalPages}
+                  onClick={() => setEventsPage((p) => Math.min(totalPages, p + 1))}
+                  style={{ fontSize: 11.5, padding: '4px 10px', opacity: eventsPage >= totalPages ? 0.5 : 1, cursor: eventsPage >= totalPages ? 'not-allowed' : 'pointer' }}
+                >
+                  Next →
+                </button>
+              </div>
+            </div>
+          );
+        })()}
       </section>
 
       {/* ── "LITTLE BIG SCREEN" ZONE SETUP MODAL ── */}
