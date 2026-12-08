@@ -17,6 +17,9 @@ export default function App() {
   const [bigScreenStation, setBigScreenStation] = useState(null);
   const [activeZoneType, setActiveZoneType] = useState('basin_zone'); // 'basin_zone' | 'corridor_zone'
   const [isAddStationOpen, setIsAddStationOpen] = useState(false);
+  const [isManageCamerasOpen, setIsManageCamerasOpen] = useState(false);
+  const [editingStationId, setEditingStationId] = useState(null);
+  const [returnToManageAfterEdit, setReturnToManageAfterEdit] = useState(false);
   const [newStationForm, setNewStationForm] = useState({ id: '', name: '', stream: '', role: 'scrub_station', target_wash_seconds: 20 });
   const [saveStatus, setSaveStatus] = useState('');
   const [hoveredTrend, setHoveredTrend] = useState(null);
@@ -246,24 +249,110 @@ export default function App() {
     }
   };
 
-  const handleAddStation = async (e) => {
+  const openAddStationModal = (fromManage = false) => {
+    setEditingStationId(null);
+    setNewStationForm({ id: '', name: '', stream: '', role: 'scrub_station', target_wash_seconds: 20 });
+    setReturnToManageAfterEdit(Boolean(fromManage));
+    if (fromManage) setIsManageCamerasOpen(false);
+    setIsAddStationOpen(true);
+  };
+
+  const openEditStationModal = (station) => {
+    setEditingStationId(station.id);
+    setNewStationForm({
+      id: station.id,
+      name: station.name || '',
+      stream: station.stream || '',
+      role: station.role || 'scrub_station',
+      target_wash_seconds: station.target_wash_seconds || 20,
+    });
+    setReturnToManageAfterEdit(true);
+    setIsManageCamerasOpen(false);
+    setIsAddStationOpen(true);
+  };
+
+  const closeStationFormModal = () => {
+    setIsAddStationOpen(false);
+    setEditingStationId(null);
+    if (returnToManageAfterEdit) {
+      setIsManageCamerasOpen(true);
+      setReturnToManageAfterEdit(false);
+    }
+  };
+
+  const handleSaveStation = async (e) => {
     e.preventDefault();
-    if (!newStationForm.id || !newStationForm.name || !newStationForm.stream) return;
+    const trimmedName = (newStationForm.name || '').trim();
+    const trimmedStream = (newStationForm.stream || '').trim();
+    const trimmedId = (newStationForm.id || '').trim();
+    if (!trimmedName || !trimmedStream || (!editingStationId && !trimmedId)) return;
+
+    const targetWash = parseInt(newStationForm.target_wash_seconds, 10) || 20;
+
     try {
-      const res = await fetch(`${API_BASE}/api/stations`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(newStationForm),
-      });
-      if (res.ok) {
-        setIsAddStationOpen(false);
-        setNewStationForm({ id: '', name: '', stream: '', role: 'scrub_station', target_wash_seconds: 20 });
-        fetchState();
+      if (editingStationId) {
+        const res = await fetch(`${API_BASE}/api/stations/${encodeURIComponent(editingStationId)}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            name: trimmedName,
+            stream: trimmedStream,
+            role: newStationForm.role || 'scrub_station',
+            target_wash_seconds: targetWash,
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data.station) {
+          setStations(prev => prev.map(s => s.id === editingStationId ? data.station : s));
+          setStreamEpoch((v) => v + 1);
+          fetchState();
+          closeStationFormModal();
+        } else {
+          alert(data.error || "Failed to update scrub station.");
+        }
       } else {
-        alert("Failed to add scrub station.");
+        const res = await fetch(`${API_BASE}/api/stations`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            ...newStationForm,
+            id: trimmedId,
+            name: trimmedName,
+            stream: trimmedStream,
+            target_wash_seconds: targetWash,
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok) {
+          setNewStationForm({ id: '', name: '', stream: '', role: 'scrub_station', target_wash_seconds: 20 });
+          fetchState();
+          closeStationFormModal();
+        } else {
+          alert(data.error || "Failed to add scrub station.");
+        }
       }
     } catch (err) {
-      alert("Error adding scrub station: " + err.message);
+      alert(`Error ${editingStationId ? 'updating' : 'adding'} scrub station: ` + err.message);
+    }
+  };
+
+  const handleDeleteStation = async (station) => {
+    if (!window.confirm(`Remove scrub station "${station.name}" (${station.id})?`)) return;
+    try {
+      const res = await fetch(`${API_BASE}/api/stations/${encodeURIComponent(station.id)}`, {
+        method: 'DELETE',
+      });
+      if (res.ok) {
+        setStations(prev => prev.filter(s => s.id !== station.id));
+        if (selectedStationId === station.id) {
+          setSelectedStationId('all');
+        }
+        fetchState();
+      } else {
+        alert("Failed to remove scrub station.");
+      }
+    } catch (err) {
+      alert("Error removing scrub station: " + err.message);
     }
   };
 
@@ -370,7 +459,10 @@ export default function App() {
           <div className="live-badge">
             <span className="live-dot"></span> {timeRange === 'today' ? 'Live' : 'Audit'}
           </div>
-          <button className="btn btn-primary" onClick={() => setIsAddStationOpen(true)}>
+          <button className="btn btn-secondary" onClick={() => setIsManageCamerasOpen(true)}>
+            📷 Manage Cameras
+          </button>
+          <button className="btn btn-primary" onClick={() => openAddStationModal(false)}>
             + Add Scrub Station
           </button>
         </div>
@@ -1314,15 +1406,125 @@ export default function App() {
         </div>
       )}
 
-      {/* ── ADD NEW STATION MODAL ── */}
+      {/* ── MANAGE CAMERAS MODAL ── */}
+      {isManageCamerasOpen && (
+        <div className="modal-backdrop">
+          <div className="modal-dialog-large" style={{ maxWidth: 680 }}>
+            <div className="modal-header-large">
+              <div>
+                <h2 style={{ fontSize: 17, fontWeight: 800, color: '#0f172a', margin: 0 }}>Manage Scrub Station Cameras</h2>
+                <div style={{ fontSize: 12, color: '#64748b', marginTop: 2 }}>
+                  Edit station names, RTSP URLs, or target wash durations without losing zone calibrations
+                </div>
+              </div>
+              <button className="btn btn-secondary btn-sm" onClick={() => setIsManageCamerasOpen(false)}>✕</button>
+            </div>
+            <div style={{ padding: 20, maxHeight: '62vh', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 10 }}>
+              {stations.length === 0 ? (
+                <div style={{ textAlign: 'center', padding: 24, color: '#64748b', fontSize: 13 }}>
+                  No active scrub stations configured.
+                </div>
+              ) : (
+                stations.map((s) => {
+                  const w = state?.workers?.[s.id] || {};
+                  const isOnline = Boolean(w.has_stream) && !w.error;
+                  return (
+                    <div
+                      key={s.id}
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        gap: 12,
+                        padding: '12px 14px',
+                        borderRadius: 10,
+                        border: '1px solid #e2e8f0',
+                        background: '#f8fafc',
+                      }}
+                    >
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                          <span style={{ fontWeight: 700, fontSize: 14, color: '#0f172a' }}>{s.name}</span>
+                          <span style={{ fontSize: 11, fontWeight: 600, color: '#475569', background: '#e2e8f0', padding: '2px 7px', borderRadius: 999 }}>
+                            {s.id}
+                          </span>
+                          <span style={{ fontSize: 11, fontWeight: 600, color: '#0284c7', background: '#e0f2fe', padding: '2px 7px', borderRadius: 999 }}>
+                            Target: {s.target_wash_seconds || 20}s
+                          </span>
+                          <span
+                            style={{
+                              fontSize: 11,
+                              fontWeight: 700,
+                              color: isOnline ? '#047857' : '#b91c1c',
+                              background: isOnline ? '#d1fae5' : '#fee2e2',
+                              padding: '2px 8px',
+                              borderRadius: 999,
+                            }}
+                          >
+                            {isOnline ? `● ONLINE (${Number(w.fps || 0).toFixed(1)} FPS)` : '● OFFLINE'}
+                          </span>
+                        </div>
+                        <div
+                          style={{
+                            fontSize: 12,
+                            color: '#475569',
+                            fontFamily: 'monospace',
+                            marginTop: 5,
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                          }}
+                          title={s.stream}
+                        >
+                          {s.stream}
+                        </div>
+                      </div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          onClick={() => openEditStationModal(s)}
+                        >
+                          ✏️ Edit
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          style={{ color: '#dc2626', borderColor: '#fecaca', background: '#fef2f2' }}
+                          onClick={() => handleDeleteStation(s)}
+                          title="Remove Scrub Station"
+                        >
+                          🗑️
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+            <div className="modal-footer-large">
+              <button type="button" className="btn btn-secondary" onClick={() => setIsManageCamerasOpen(false)}>
+                Close
+              </button>
+              <button type="button" className="btn btn-primary" onClick={() => openAddStationModal(true)}>
+                + Add Scrub Station
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ── ADD / EDIT STATION MODAL ── */}
       {isAddStationOpen && (
         <div className="modal-backdrop">
           <div className="modal-dialog-large" style={{ maxWidth: 500 }}>
             <div className="modal-header-large">
-              <h2 style={{ fontSize: 17, fontWeight: 800, color: '#0f172a' }}>Add New Scrub Station</h2>
-              <button className="btn btn-secondary btn-sm" onClick={() => setIsAddStationOpen(false)}>✕</button>
+              <h2 style={{ fontSize: 17, fontWeight: 800, color: '#0f172a' }}>
+                {editingStationId ? 'Edit Scrub Station' : 'Add New Scrub Station'}
+              </h2>
+              <button className="btn btn-secondary btn-sm" onClick={closeStationFormModal}>✕</button>
             </div>
-            <form onSubmit={handleAddStation}>
+            <form onSubmit={handleSaveStation}>
               <div style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 14 }}>
                 <div>
                   <label className="form-label">Station Name</label>
@@ -1332,11 +1534,11 @@ export default function App() {
                     value={newStationForm.name}
                     onChange={(e) => {
                       const name = e.target.value;
-                      setNewStationForm({
-                        ...newStationForm,
+                      setNewStationForm(prev => ({
+                        ...prev,
                         name,
-                        id: name.toLowerCase().replace(/[^a-z0-9]/g, '_')
-                      });
+                        id: editingStationId ? prev.id : name.toLowerCase().replace(/[^a-z0-9]/g, '_'),
+                      }));
                     }}
                     required
                   />
@@ -1348,8 +1550,15 @@ export default function App() {
                     placeholder="e.g. ot4_scrub"
                     value={newStationForm.id}
                     onChange={(e) => setNewStationForm({ ...newStationForm, id: e.target.value })}
-                    required
+                    disabled={Boolean(editingStationId)}
+                    style={editingStationId ? { background: '#f1f5f9', color: '#64748b', cursor: 'not-allowed' } : undefined}
+                    required={!editingStationId}
                   />
+                  {editingStationId && (
+                    <div style={{ fontSize: 11, color: '#64748b', marginTop: 3 }}>
+                      Station ID is locked while editing to preserve zones and event history.
+                    </div>
+                  )}
                 </div>
                 <div>
                   <label className="form-label">RTSP Stream Path or URL</label>
@@ -1369,7 +1578,7 @@ export default function App() {
                     max="180"
                     className="form-input"
                     value={newStationForm.target_wash_seconds}
-                    onChange={(e) => setNewStationForm({ ...newStationForm, target_wash_seconds: parseInt(e.target.value) })}
+                    onChange={(e) => setNewStationForm({ ...newStationForm, target_wash_seconds: parseInt(e.target.value, 10) || 20 })}
                   />
                   <div style={{ fontSize: 11, color: '#64748b', marginTop: 3 }}>
                     WHO standard: 20s for general antiseptic wash; 120s for surgical pre-op scrub.
@@ -1377,11 +1586,11 @@ export default function App() {
                 </div>
               </div>
               <div className="modal-footer-large">
-                <button type="button" className="btn btn-secondary" onClick={() => setIsAddStationOpen(false)}>
+                <button type="button" className="btn btn-secondary" onClick={closeStationFormModal}>
                   Cancel
                 </button>
                 <button type="submit" className="btn btn-primary">
-                  🚀 Launch Station Stream
+                  {editingStationId ? '💾 Save Changes' : '🚀 Launch Station Stream'}
                 </button>
               </div>
             </form>

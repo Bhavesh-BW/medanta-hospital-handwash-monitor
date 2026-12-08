@@ -24,7 +24,7 @@ import threading
 import collections
 from pathlib import Path
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, unquote
 
 os.environ.setdefault('OMP_NUM_THREADS', '2')
 os.environ.setdefault('MKL_NUM_THREADS', '2')
@@ -619,6 +619,18 @@ class Store:
             ))
             conn.commit()
             conn.close()
+
+    def deactivate_station(self, station_id):
+        with self.lock:
+            conn = self._get_conn()
+            cur = conn.execute(
+                'UPDATE stations_config SET active = 0, updated_at = ? WHERE id = ? AND active = 1',
+                (int(time.time() * 1000), station_id)
+            )
+            conn.commit()
+            changed = cur.rowcount > 0
+            conn.close()
+            return changed
 
     def log_event(self, ev):
         with self.lock:
@@ -1722,11 +1734,61 @@ class HandwashServer:
             if 'corridor_zone' not in config:
                 config['corridor_zone'] = [[0.40, 0.20], [0.70, 0.20], [0.70, 0.95], [0.40, 0.95]]
 
+            old_worker = self.workers.pop(sid, None)
+            if old_worker is not None:
+                old_worker.stop()
+
             self.store.save_station(config)
             worker = StationWorker(config, self.store, self.model_pool)
             self.workers[sid] = worker
             worker.start()
             return True, config
+
+    def update_station(self, station_id, updates):
+        with self.lock:
+            stations = self.store.get_stations()
+            existing = next((s for s in stations if s['id'] == station_id), None)
+            if not existing:
+                return False, "Station not found"
+
+            updated = dict(existing)
+            if 'name' in updates and updates['name'] is not None:
+                updated['name'] = str(updates['name']).strip()
+            if 'stream' in updates and updates['stream'] is not None:
+                updated['stream'] = str(updates['stream']).strip()
+            if 'role' in updates and updates['role'] is not None:
+                updated['role'] = str(updates['role']).strip() or existing.get('role', 'scrub_station')
+            if 'target_wash_seconds' in updates and updates['target_wash_seconds'] is not None:
+                updated['target_wash_seconds'] = int(updates['target_wash_seconds'])
+            if 'min_attempt_seconds' in updates and updates['min_attempt_seconds'] is not None:
+                updated['min_attempt_seconds'] = float(updates['min_attempt_seconds'])
+
+            if not updated.get('name') or not updated.get('stream'):
+                return False, "Station name and RTSP stream are required"
+
+            self.store.save_station(updated)
+            stream_changed = updated['stream'] != existing.get('stream')
+            worker = self.workers.get(station_id)
+            if stream_changed or worker is None:
+                if worker is not None:
+                    worker.stop()
+                new_worker = StationWorker(updated, self.store, self.model_pool)
+                self.workers[station_id] = new_worker
+                new_worker.start()
+            else:
+                worker.config = updated
+                worker.update_zones(updated)
+            return True, updated
+
+    def delete_station(self, station_id):
+        with self.lock:
+            removed = self.store.deactivate_station(station_id)
+            if not removed:
+                return False, "Station not found"
+            worker = self.workers.pop(station_id, None)
+            if worker is not None:
+                worker.stop()
+            return True, "Station deleted"
 
 
 # ── HTTP Request Handler ─────────────────────────────────────────────────────
@@ -1968,6 +2030,31 @@ class HandwashRequestHandler(BaseHTTPRequestHandler):
                 self.wfile.write(json.dumps({'error': str(e)}).encode('utf-8'))
             return
 
+        # Update station details (name, stream, target duration): /api/stations/<id>
+        if path.startswith('/api/stations/') and not path.endswith('/zones'):
+            parts = [p for p in path.split('/') if p]
+            if len(parts) == 3:
+                station_id = unquote(parts[2])
+                length = int(self.headers.get('Content-Length', 0))
+                body = self.rfile.read(length).decode('utf-8') if length > 0 else '{}'
+                try:
+                    updates = json.loads(body)
+                    ok, res = GLOBAL_SERVER.update_station(station_id, updates)
+                    status = 200 if ok else (404 if res == "Station not found" else 400)
+                    self.send_response(status)
+                    self.send_header('Content-Type', 'application/json')
+                    self.send_cors()
+                    self.end_headers()
+                    payload = {'success': ok, 'station': res} if ok else {'success': False, 'error': res}
+                    self.wfile.write(json.dumps(payload).encode('utf-8'))
+                except Exception as e:
+                    self.send_response(500)
+                    self.send_header('Content-Type', 'application/json')
+                    self.send_cors()
+                    self.end_headers()
+                    self.wfile.write(json.dumps({'error': str(e)}).encode('utf-8'))
+                return
+
         self.send_response(404)
         self.end_headers()
 
@@ -2022,6 +2109,18 @@ class HandwashRequestHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(json.dumps({'success': True}).encode('utf-8'))
             return
+
+        if path.startswith('/api/stations/'):
+            parts = [p for p in path.split('/') if p]
+            if len(parts) == 3:
+                station_id = unquote(parts[2])
+                ok, msg = GLOBAL_SERVER.delete_station(station_id)
+                self.send_response(200 if ok else 404)
+                self.send_header('Content-Type', 'application/json')
+                self.send_cors()
+                self.end_headers()
+                self.wfile.write(json.dumps({'success': ok, 'message': msg}).encode('utf-8'))
+                return
 
         self.send_response(404)
         self.end_headers()
