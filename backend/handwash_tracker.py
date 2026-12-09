@@ -52,6 +52,8 @@ if not MODELS_DIR.exists():
 LIVE_DB_PATH = Path(os.environ.get('HANDWASH_MONITOR_DB', str(ROOT / 'handwash_monitor.db')))
 DEMO_DB_PATH = Path(str(ROOT / 'handwash_monitor_demo.db'))
 RECORDINGS_DIR = ROOT / "recordings"
+if not RECORDINGS_DIR.exists() and Path(r"d:\Python Projects\recordings").exists():
+    RECORDINGS_DIR = Path(r"d:\Python Projects\recordings")
 
 def get_playlist(path_or_dir):
     if not path_or_dir:
@@ -77,11 +79,18 @@ def get_playlist(path_or_dir):
         return [p]
     return [p]
 
+def _resolve_demo_source(folder_name, file_prefix):
+    folder = RECORDINGS_DIR / folder_name
+    if folder.is_dir():
+        return str(folder)
+    return str(RECORDINGS_DIR / file_prefix)
+
+
 DEMO_HANDWASH_RECORDINGS = {
-    'cathlab_scrub': str(RECORDINGS_DIR / "cathlab_scrub"),
-    'near_ot_scrub': str(RECORDINGS_DIR / "near_ot_scrub"),
-    'CathlabNS': str(RECORDINGS_DIR / "cathlab_scrub"),
-    'NearOT': str(RECORDINGS_DIR / "near_ot_scrub"),
+    'cathlab_scrub': _resolve_demo_source("cathlab_scrub", "CathlabNS"),
+    'near_ot_scrub': _resolve_demo_source("near_ot_scrub", "NearOT"),
+    'CathlabNS': _resolve_demo_source("cathlab_scrub", "CathlabNS"),
+    'NearOT': _resolve_demo_source("near_ot_scrub", "NearOT"),
 }
 MODE_STATE_FILE = ROOT / "feed_mode.json"
 CURRENT_FEED_MODE = 'live'
@@ -246,6 +255,8 @@ class Track:
 
         # Hand wash state
         self.in_basin = False
+        self.outside_basin_since = None
+        self.occluded_wash_start = None
         self.basin_entry_time = None
         self.zone_entry_pt = None
         self.stationary_duration = 0.0
@@ -256,6 +267,11 @@ class Track:
         self.wash_duration = 0.0
         self.is_compliant = False
         self.logged_event = False
+        self.wash_snapshots = []
+        self.wash_snap_interval = 2.0
+        self.last_wash_snap_ts = 0.0
+        self.idle_snapshots = []
+        self.last_idle_snap_ts = 0.0
 
         # Corridor bypass tracking
         self.in_corridor = False
@@ -314,8 +330,11 @@ class Track:
                 if not head_pts_x and sho_w_bw <= 0.30 and arm_pts and max(arm_pts) >= 0.05:
                     near_ear = lear if sink_side == 'left' else rear
                     far_ear = rear if sink_side == 'left' else lear
-                    if float(near_ear[2]) >= float(far_ear[2]) + 0.20:
+                    if float(near_ear[2]) >= float(far_ear[2]) + 0.15:
                         head_pts_x = [float(kp[0]) for kp in (nose, le, re) if kp[2] >= 0.15]
+                        # Deep recessed bay (face completely turned into sink/cap): side profile + sink-side arm reach confirms facing sink
+                        if not head_pts_x and max(arm_pts) >= 0.06 and (sum(arm_pts) / len(arm_pts)) >= 0.0:
+                            facing = True
 
                 if head_pts_x:
                     head_mean_x = sum(head_pts_x) / len(head_pts_x)
@@ -1099,15 +1118,18 @@ class StationWorker(threading.Thread):
             video_fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
             frame_delay = 1.0 / max(10.0, min(25.0, video_fps))
             frame_times = collections.deque(maxlen=30)
+            last_frame = None
 
             while self.running:
                 t0 = time.time()
                 ret, frame = cap.read()
                 if not ret or frame is None:
                     if is_file and playlist:
+                        self._flush_active_tracks(last_frame, time.time(), exit_reason='clip ended')
                         playlist_idx = (playlist_idx + 1) % len(playlist)
                         current_source = playlist[playlist_idx]
                         self.tracks = []
+                        last_frame = None
                         cap.release()
                         cap = cv2.VideoCapture(current_source, cv2.CAP_FFMPEG)
                         time.sleep(0.02)
@@ -1115,6 +1137,8 @@ class StationWorker(threading.Thread):
                     with self.lock:
                         self.error = "Stream disconnected, retrying..."
                     break
+
+                last_frame = frame
 
                 h, w = frame.shape[:2]
                 now = time.time()
@@ -1140,14 +1164,14 @@ class StationWorker(threading.Thread):
             cap.release()
             time.sleep(1.0)
 
-    def _detect_and_associate(self, frame, now, infer_imgsz):
-        """Run YOLO person inference and associate detections to active tracks via IoU."""
+    def _infer_detections(self, frame, infer_imgsz):
+        """Run YOLO person inference and return detections plus inference duration in ms."""
         t_inf = time.time()
         with self.model_pool.lock:
             results = self.model_pool.model.predict(
                 frame,
                 classes=[0],
-                conf=0.35,
+                conf=0.25,
                 verbose=False,
                 device=DEVICE,
                 imgsz=infer_imgsz
@@ -1165,17 +1189,56 @@ class StationWorker(threading.Thread):
                 for idx, (box, conf) in enumerate(zip(xyxy, confs)):
                     kp = kps_arr[idx] if (kps_arr is not None and idx < len(kps_arr)) else None
                     detections.append((box, float(conf), kp))
+        return detections, scan_ms
 
+    def _associate_detections(self, detections, now):
+        """Associate person detections to active tracks via IoU, protecting stationed basin washers from passerby steals."""
+        with self.lock:
+            basin_poly = self.basin_zone
+        snap_shape = getattr(self, '_last_frame_shape', None)
+        fw, fh = (snap_shape[1], snap_shape[0]) if snap_shape else (None, None)
+
+        def _pt_in_basin(box):
+            if not basin_poly or not fw or not fh:
+                return False
+            fx = (box[0] + box[2]) / 2.0
+            fy = float(box[3]) - 2.0
+            return _point_in_norm_poly((fx / fw, fy / fh), basin_poly)
+
+        # Match stationed basin tracks first so passersby don't steal their detections
+        ordered_tracks = sorted(
+            self.tracks,
+            key=lambda t: (0 if (t.in_basin and t.stationary_duration >= 1.0) else 1, t.track_id),
+        )
         matched_dets = set()
-        for tr in self.tracks:
-            best_iou = 0.0
+        for tr in ordered_tracks:
+            is_stationed_washer = tr.in_basin and tr.stationary_duration >= 1.0
+            old_area = max(1.0, float((tr.bbox[2] - tr.bbox[0]) * (tr.bbox[3] - tr.bbox[1])))
+            old_cx = 0.5 * (tr.bbox[0] + tr.bbox[2])
+            old_cy = float(tr.bbox[3])
+
+            best_score = 0.0
             best_di = -1
             for di, (box, conf, kp) in enumerate(detections):
                 if di in matched_dets:
                     continue
                 iou = _iou(tr.bbox, box)
-                if iou > 0.25 and iou > best_iou:
-                    best_iou = iou
+                if iou <= 0.25:
+                    continue
+                cand_in_basin = _pt_in_basin(box)
+                if is_stationed_washer and not cand_in_basin:
+                    new_area = max(1.0, float((box[2] - box[0]) * (box[3] - box[1])))
+                    area_ratio = max(new_area / old_area, old_area / new_area)
+                    shift_norm = (
+                        math.hypot((0.5 * (box[0] + box[2]) - old_cx) / fw, (float(box[3]) - old_cy) / fh)
+                        if (fw and fh) else 0.0
+                    )
+                    # Reject foreground bed-pushers/passersby overlapping an occluded sink track
+                    if (iou < 0.62 and (area_ratio > 1.45 or shift_norm > 0.045)) or tr.misses > 0:
+                        continue
+                score = iou + (0.25 if (is_stationed_washer and cand_in_basin) else 0.0)
+                if score > best_score:
+                    best_score = score
                     best_di = di
             if best_di >= 0:
                 det_box, det_conf, det_kp = detections[best_di]
@@ -1185,14 +1248,124 @@ class StationWorker(threading.Thread):
                 tr.misses += 1
 
         for di, (box, conf, kp) in enumerate(detections):
-            if di not in matched_dets:
+            if di not in matched_dets and conf >= 0.35:
                 new_tr = Track(self.next_track_id, box, conf, now, keypoints=kp)
                 self.next_track_id += 1
                 self.tracks.append(new_tr)
 
+    def _detect_and_associate(self, frame, now, infer_imgsz):
+        """Run YOLO person inference and associate detections to active tracks via IoU."""
+        detections, scan_ms = self._infer_detections(frame, infer_imgsz)
+        self._associate_detections(detections, now)
         return scan_ms
 
+    def _sample_track_snapshot(self, tr, frame, now):
+        """Sample clean frames during active scrubbing (or facing sink) for middle-action snapshots."""
+        if frame is None:
+            return
+        if tr.scrub_active and tr.facing_sink:
+            if not tr.wash_snapshots or (now - tr.last_wash_snap_ts) >= tr.wash_snap_interval:
+                ok, buf = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
+                if ok:
+                    tr.wash_snapshots.append(buf.tobytes())
+                    tr.last_wash_snap_ts = now
+                    if len(tr.wash_snapshots) >= 16:
+                        tr.wash_snapshots = tr.wash_snapshots[::2]
+                        tr.wash_snap_interval = min(10.0, tr.wash_snap_interval * 2.0)
+        elif tr.facing_sink and tr.stationary_duration >= 1.0:
+            if not tr.idle_snapshots or (now - tr.last_idle_snap_ts) >= 2.0:
+                ok, buf = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
+                if ok:
+                    tr.idle_snapshots.append(buf.tobytes())
+                    tr.last_idle_snap_ts = now
+                    if len(tr.idle_snapshots) >= 10:
+                        tr.idle_snapshots = tr.idle_snapshots[::2]
+
+    def _save_mid_action_snapshot(self, tr, fallback_frame, now, prefer_wash=True):
+        """Persist the temporal midpoint snapshot of the wash action to snapshots/."""
+        pool = (tr.wash_snapshots or tr.idle_snapshots) if prefer_wash else (tr.idle_snapshots or tr.wash_snapshots)
+        snap_filename = f"{self.config['id']}_{int(now)}.jpg"
+        snap_path = SNAPSHOTS_DIR / snap_filename
+        try:
+            if pool:
+                snap_path.write_bytes(pool[len(pool) // 2])
+                return snap_filename
+            if fallback_frame is not None:
+                cv2.imwrite(str(snap_path), fallback_frame)
+                return snap_filename
+        except Exception:
+            return None
+        return None
+
+    def _finalize_basin_track(self, tr, frame, now, target_sec, min_sec, exit_reason=None):
+        """Finalize and log an unlogged basin session on zone exit, occlusion loss, or clip end."""
+        tr.in_basin = False
+        tr.outside_basin_since = None
+        tr.occluded_wash_start = None
+        completed_wash = tr.active_wash_duration
+        stood_duration = tr.stationary_duration
+        faced_duration = tr.facing_sink_duration
+        total_zone_time = max(0.0, now - (tr.basin_entry_time or now))
+        dir_label = exit_reason or tr.last_direction.replace('_', ' ')
+
+        if not tr.logged_event:
+            tr.logged_event = True
+            if completed_wash >= target_sec:
+                snap_filename = self._save_mid_action_snapshot(tr, frame, now, prefer_wash=True)
+                self.store.log_event({
+                    'station_id': self.config['id'],
+                    'station_name': self.config['name'],
+                    'event_type': 'compliant',
+                    'severity': 'low',
+                    'duration_seconds': completed_wash,
+                    'target_seconds': target_sec,
+                    'snapshot_filename': snap_filename,
+                    'details': f"Full {int(completed_wash)}s active scrub verified (facing sink + arm motion; stood {int(stood_duration)}s)"
+                })
+            elif completed_wash >= min_sec:
+                snap_filename = self._save_mid_action_snapshot(tr, frame, now, prefer_wash=True)
+                self.store.log_event({
+                    'station_id': self.config['id'],
+                    'station_name': self.config['name'],
+                    'event_type': 'incomplete',
+                    'severity': 'medium',
+                    'duration_seconds': completed_wash,
+                    'target_seconds': target_sec,
+                    'snapshot_filename': snap_filename,
+                    'details': f"Active scrub {int(completed_wash)}s / {target_sec}s target (stood {int(stood_duration)}s), exited ({dir_label})"
+                })
+            elif faced_duration >= min_sec:
+                snap_filename = self._save_mid_action_snapshot(tr, frame, now, prefer_wash=False)
+                self.store.log_event({
+                    'station_id': self.config['id'],
+                    'station_name': self.config['name'],
+                    'event_type': 'missed',
+                    'severity': 'high',
+                    'duration_seconds': completed_wash,
+                    'target_seconds': target_sec,
+                    'snapshot_filename': snap_filename,
+                    'details': f"Faced sink {int(faced_duration)}s with no wash motion (active {int(completed_wash)}s, {tr.wash_reason.replace('_', ' ')})"
+                })
+            else:
+                print(
+                    f"[NON-HYGIENE STAND/PASS IGNORED] {self.config['id']} Track #{tr.track_id}: "
+                    f"direction={tr.last_direction} zone_time={total_zone_time:.1f}s "
+                    f"stationary={stood_duration:.1f}s faced_sink={faced_duration:.1f}s (< {min_sec}s)"
+                )
+
+        tr.wash_snapshots.clear()
+        tr.idle_snapshots.clear()
+
+    def _flush_active_tracks(self, frame, now, exit_reason='clip ended'):
+        with self.lock:
+            target_sec = self.target_wash_seconds
+            min_sec = self.min_attempt_seconds
+        for tr in self.tracks:
+            if tr.in_basin and not tr.logged_event:
+                self._finalize_basin_track(tr, frame, now, target_sec, min_sec, exit_reason=exit_reason)
+
     def _step_tracks_and_publish(self, frame, w, h, now, t0, scan_elapsed, frame_times, update_motion=True):
+                self._last_frame_shape = (h, w)
 
                 with self.lock:
                     basin_poly = self.basin_zone
@@ -1227,9 +1400,11 @@ class StationWorker(threading.Thread):
 
                     if in_basin:
                         tr.ever_visited_basin = True
+                        tr.outside_basin_since = None
                         if not tr.in_basin:
                             # Just entered basin zone!
                             tr.in_basin = True
+                            tr.outside_basin_since = None
                             tr.basin_entry_time = now
                             tr.zone_entry_pt = norm_pt
                             tr.stationary_duration = 0.0
@@ -1243,9 +1418,25 @@ class StationWorker(threading.Thread):
                             tr.wash_duration = 0.0
                             tr.is_compliant = False
                             tr.logged_event = False
+                            tr.occluded_wash_start = None
+                            tr.wash_snapshots.clear()
+                            tr.idle_snapshots.clear()
+                            tr.wash_snap_interval = 2.0
+                            tr.last_wash_snap_ts = 0.0
+                            tr.last_idle_snap_ts = 0.0
                         else:
                             # Layer 0: Gate out walk-throughs (must be stationary at sink)
                             if tr.misses == 0:
+                                # Commit paused occlusion wash time once the occluded washer re-appears in the basin
+                                if tr.occluded_wash_start is not None:
+                                    occ_dt = max(0.0, now - tr.occluded_wash_start)
+                                    tr.stationary_duration += occ_dt
+                                    tr.facing_sink_duration += occ_dt
+                                    tr.active_wash_duration += occ_dt
+                                    tr.last_stationary_ts = now
+                                    tr.last_active_scrub_ts = now
+                                    tr.occluded_wash_start = None
+
                                 is_stationary_now = (tr.movement_state == 'stationary')
                                 scrub_shift_grace = (
                                     tr.last_stationary_ts is not None
@@ -1274,8 +1465,20 @@ class StationWorker(threading.Thread):
                                         tr.last_active_scrub_ts = now
                                     elif scrub_pause_grace:
                                         tr.active_wash_duration += dt_step
+                            else:
+                                # Keep counting wash timer live while an active washer is temporarily occluded (e.g. bed crossing)
+                                if (
+                                    tr.occluded_wash_start is None
+                                    and tr.active_wash_duration >= 1.0
+                                    and tr.last_active_scrub_ts is not None
+                                    and (tr.last_seen - tr.last_active_scrub_ts) <= 2.0
+                                ):
+                                    tr.occluded_wash_start = tr.last_seen
 
-                            tr.wash_duration = tr.active_wash_duration
+                            occ_elapsed = max(0.0, now - tr.occluded_wash_start) if tr.occluded_wash_start is not None else 0.0
+                            tr.wash_duration = tr.active_wash_duration + occ_elapsed
+                            if tr.misses == 0:
+                                self._sample_track_snapshot(tr, frame, now)
 
                         if tr.wash_duration >= target_sec:
                             tr.is_compliant = True
@@ -1288,82 +1491,34 @@ class StationWorker(threading.Thread):
                                 active_is_compliant = True
 
                     else:
-                        # Person is outside basin zone
+                        # Person is outside basin zone (debounce 1.5s to ignore momentary box-overlap jitter)
                         if tr.in_basin:
-                            # Person just stepped away from basin!
-                            tr.in_basin = False
-                            completed_wash = tr.active_wash_duration
-                            stood_duration = tr.stationary_duration
-                            faced_duration = tr.facing_sink_duration
-                            total_zone_time = max(0.0, now - (tr.basin_entry_time or now))
-                            dir_label = tr.last_direction.replace('_', ' ')
-
-                            if not tr.logged_event:
-                                tr.logged_event = True
-                                if completed_wash >= target_sec:
-                                    snap_filename = f"{self.config['id']}_{int(now)}.jpg"
-                                    snap_path = SNAPSHOTS_DIR / snap_filename
-                                    try:
-                                        cv2.imwrite(str(snap_path), frame)
-                                    except Exception:
-                                        snap_filename = None
-                                    # COMPLIANT HAND WASH!
-                                    self.store.log_event({
-                                        'station_id': self.config['id'],
-                                        'station_name': self.config['name'],
-                                        'event_type': 'compliant',
-                                        'severity': 'low',
-                                        'duration_seconds': completed_wash,
-                                        'target_seconds': target_sec,
-                                        'snapshot_filename': snap_filename,
-                                        'details': f"Full {int(completed_wash)}s active scrub verified (facing sink + arm motion; stood {int(stood_duration)}s)"
-                                    })
-                                elif completed_wash >= min_sec:
-                                    snap_filename = f"{self.config['id']}_{int(now)}.jpg"
-                                    snap_path = SNAPSHOTS_DIR / snap_filename
-                                    try:
-                                        cv2.imwrite(str(snap_path), frame)
-                                    except Exception:
-                                        snap_filename = None
-                                    # INCOMPLETE SCRUB (started facing sink + scrub motion >= min_sec, left early)
-                                    self.store.log_event({
-                                        'station_id': self.config['id'],
-                                        'station_name': self.config['name'],
-                                        'event_type': 'incomplete',
-                                        'severity': 'medium',
-                                        'duration_seconds': completed_wash,
-                                        'target_seconds': target_sec,
-                                        'snapshot_filename': snap_filename,
-                                        'details': f"Active scrub {int(completed_wash)}s / {target_sec}s target (stood {int(stood_duration)}s), exited ({dir_label})"
-                                    })
-                                elif faced_duration >= min_sec:
-                                    snap_filename = f"{self.config['id']}_{int(now)}.jpg"
-                                    snap_path = SNAPSHOTS_DIR / snap_filename
-                                    try:
-                                        cv2.imwrite(str(snap_path), frame)
-                                    except Exception:
-                                        snap_filename = None
-                                    # STOOD FACING SINK IDLE WITHOUT WASHING (anti-cheat catch)
-                                    self.store.log_event({
-                                        'station_id': self.config['id'],
-                                        'station_name': self.config['name'],
-                                        'event_type': 'missed',
-                                        'severity': 'high',
-                                        'duration_seconds': completed_wash,
-                                        'target_seconds': target_sec,
-                                        'snapshot_filename': snap_filename,
-                                        'details': f"Faced sink {int(faced_duration)}s with no wash motion (active {int(completed_wash)}s, {tr.wash_reason.replace('_', ' ')})"
-                                    })
-                                else:
-                                    print(
-                                        f"[NON-HYGIENE STAND/PASS IGNORED] {self.config['id']} Track #{tr.track_id}: "
-                                        f"direction={tr.last_direction} zone_time={total_zone_time:.1f}s "
-                                        f"stationary={stood_duration:.1f}s faced_sink={faced_duration:.1f}s (< {min_sec}s)"
-                                    )
-
-                        tr.in_corridor = in_corridor
-                        if in_corridor:
-                            active_corridor += 1
+                            if (
+                                tr.occluded_wash_start is None
+                                and tr.active_wash_duration >= 1.0
+                                and tr.last_active_scrub_ts is not None
+                                and (tr.last_seen - tr.last_active_scrub_ts) <= 2.0
+                            ):
+                                tr.occluded_wash_start = now
+                            if tr.misses == 0:
+                                if tr.outside_basin_since is None:
+                                    tr.outside_basin_since = now
+                                if (now - tr.outside_basin_since) >= 1.5:
+                                    self._finalize_basin_track(tr, frame, now, target_sec, min_sec)
+                            if tr.in_basin:
+                                occ_elapsed = max(0.0, now - tr.occluded_wash_start) if tr.occluded_wash_start is not None else 0.0
+                                tr.wash_duration = tr.active_wash_duration + occ_elapsed
+                                if tr.wash_duration >= target_sec:
+                                    tr.is_compliant = True
+                                if tr.active_wash_duration > 0.0 or tr.is_compliant:
+                                    active_washers += 1
+                                    active_washing_duration = max(active_washing_duration, tr.wash_duration)
+                                    if tr.is_compliant:
+                                        active_is_compliant = True
+                        else:
+                            tr.in_corridor = in_corridor
+                            if in_corridor:
+                                active_corridor += 1
 
                     if tr.misses == 0:
                         active_movements.append({
@@ -1379,8 +1534,16 @@ class StationWorker(threading.Thread):
                             'wash_reason': tr.wash_reason
                         })
 
-                # Cleanup old dead tracks
-                self.tracks = [t for t in self.tracks if not t.is_dead(now, max_age_seconds=3.0)]
+                # Finalize and cleanup old dead tracks (longer occlusion grace while stationed in basin)
+                alive_tracks = []
+                for t in self.tracks:
+                    prune_age = 10.0 if (t.in_basin and t.stationary_duration >= 1.0) else 3.0
+                    if t.is_dead(now, max_age_seconds=prune_age):
+                        if t.in_basin and not t.logged_event:
+                            self._finalize_basin_track(t, frame, now, target_sec, min_sec, exit_reason='left view')
+                    else:
+                        alive_tracks.append(t)
+                self.tracks = alive_tracks
 
                 # Compute station status
                 if active_washers > 0:
