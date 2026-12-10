@@ -1005,12 +1005,14 @@ class StationWorker(threading.Thread):
         self.config = station_config
         self.store = store
         self.model_pool = model_pool
-        self.lock = threading.Lock()
+        self.lock = threading.Condition()
         self.running = True
 
         self.latest_jpeg = None
+        self.jpeg_seq = 0
         self.latest_snapshot = None
         self._last_mjpeg_ts = 0.0
+        self._last_pub_ts = None
         self.fps = 0.0
         self.scan_ms = 0.0
         self.error = None
@@ -1043,6 +1045,8 @@ class StationWorker(threading.Thread):
 
     def stop(self):
         self.running = False
+        with self.lock:
+            self.lock.notify_all()
         grabber = getattr(self, '_grabber', None)
         if grabber is not None:
             grabber.stop()
@@ -1119,6 +1123,8 @@ class StationWorker(threading.Thread):
             frame_delay = 1.0 / max(10.0, min(25.0, video_fps))
             frame_times = collections.deque(maxlen=30)
             last_frame = None
+            last_raw_snap_ts = 0.0
+            next_tick = None
 
             while self.running:
                 t0 = time.time()
@@ -1132,6 +1138,9 @@ class StationWorker(threading.Thread):
                         last_frame = None
                         cap.release()
                         cap = cv2.VideoCapture(current_source, cv2.CAP_FFMPEG)
+                        video_fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+                        frame_delay = 1.0 / max(10.0, min(25.0, video_fps))
+                        next_tick = None
                         time.sleep(0.02)
                         continue
                     with self.lock:
@@ -1144,10 +1153,11 @@ class StationWorker(threading.Thread):
                 now = time.time()
 
                 # Cache snapshot periodically for zone editor
-                with self.lock:
-                    if self.latest_snapshot is None or (now % 3.0 < 0.15):
-                        _, snap_buf = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
+                if self.latest_snapshot is None or (now - last_raw_snap_ts) >= 3.0:
+                    _, snap_buf = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
+                    with self.lock:
                         self.latest_snapshot = snap_buf.tobytes()
+                    last_raw_snap_ts = now
 
                 ran_detect = False
                 if (now - last_detect_ts) >= detect_interval:
@@ -1157,9 +1167,16 @@ class StationWorker(threading.Thread):
 
                 self._step_tracks_and_publish(frame, w, h, now, t0, last_scan_ms, frame_times, update_motion=ran_detect)
 
-                elapsed = time.time() - t0
-                if frame_delay > elapsed:
-                    time.sleep(frame_delay - elapsed)
+                now_end = time.time()
+                if next_tick is None:
+                    next_tick = t0 + frame_delay
+                else:
+                    next_tick += frame_delay
+                sleep_for = next_tick - now_end
+                if sleep_for > 0:
+                    time.sleep(sleep_for)
+                elif sleep_for < -frame_delay * 3:
+                    next_tick = now_end
 
             cap.release()
             time.sleep(1.0)
@@ -1557,18 +1574,24 @@ class StationWorker(threading.Thread):
                 if need_hud:
                     hud_frame = frame.copy()
                     self._render_hud(hud_frame, basin_poly, corridor_poly, self.tracks, status, active_washing_duration, target_sec)
-                    if w > 1280:
-                        hud_frame = cv2.resize(hud_frame, (1280, 720), interpolation=cv2.INTER_AREA)
+                    if w > 854:
+                        target_h = max(2, int(round(h * (854.0 / w))))
+                        hud_frame = cv2.resize(hud_frame, (854, target_h), interpolation=cv2.INTER_AREA)
 
-                    _, enc = cv2.imencode('.jpg', hud_frame, [cv2.IMWRITE_JPEG_QUALITY, 72])
+                    _, enc = cv2.imencode('.jpg', hud_frame, [cv2.IMWRITE_JPEG_QUALITY, 58])
                     jpeg_bytes = enc.tobytes()
 
-                frame_times.append(max(0.001, time.time() - t0))
+                pub_now = time.time()
+                if self._last_pub_ts is not None:
+                    frame_times.append(max(0.001, pub_now - self._last_pub_ts))
+                self._last_pub_ts = pub_now
                 fps = round(1.0 / (sum(frame_times) / len(frame_times)), 1) if frame_times else 0.0
 
                 with self.lock:
                     if jpeg_bytes is not None:
                         self.latest_jpeg = jpeg_bytes
+                        self.jpeg_seq += 1
+                        self.lock.notify_all()
                     self.fps = fps
                     self.scan_ms = round(scan_elapsed, 1)
                     self.station_status = status
@@ -2084,16 +2107,28 @@ class HandwashRequestHandler(BaseHTTPRequestHandler):
             self.send_cors()
             self.end_headers()
 
-            last_sent = None
+            last_seq = -1
             while GLOBAL_SERVER.running:
                 worker = GLOBAL_SERVER.workers.get(station_id)
-                if worker is None:
+                if worker is None or not worker.running:
+                    last_seq = -1
                     time.sleep(0.1)
                     continue
                 worker._last_mjpeg_ts = time.time()
+                jpeg = None
+                seq = last_seq
                 with worker.lock:
-                    jpeg = worker.latest_jpeg
-                if jpeg is not None and jpeg is not last_sent:
+                    if worker.jpeg_seq == last_seq or worker.latest_jpeg is None:
+                        worker.lock.wait_for(
+                            lambda: (not GLOBAL_SERVER.running) or (not worker.running) or (worker.jpeg_seq != last_seq and worker.latest_jpeg is not None),
+                            timeout=0.25,
+                        )
+                    if worker.running and worker.latest_jpeg is not None and worker.jpeg_seq != last_seq:
+                        jpeg = worker.latest_jpeg
+                        seq = worker.jpeg_seq
+                if not GLOBAL_SERVER.running:
+                    break
+                if jpeg is not None and seq != last_seq:
                     try:
                         self.wfile.write(b"--frame\r\n")
                         self.wfile.write(b"Content-Type: image/jpeg\r\n")
@@ -2101,10 +2136,9 @@ class HandwashRequestHandler(BaseHTTPRequestHandler):
                         self.wfile.write(jpeg)
                         self.wfile.write(b"\r\n")
                         self.wfile.flush()
-                        last_sent = jpeg
+                        last_seq = seq
                     except Exception:
                         break
-                time.sleep(0.05)
             return
 
         # 7. Device Snapshot: /devices/<station_id>/snapshot.jpg
