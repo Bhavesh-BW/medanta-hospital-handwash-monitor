@@ -22,6 +22,8 @@ import uuid
 import sqlite3
 import threading
 import collections
+import select
+import socket
 from pathlib import Path
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs, unquote
@@ -2145,6 +2147,14 @@ class HandwashRequestHandler(BaseHTTPRequestHandler):
                             jpeg = worker.latest_jpeg
                             seq = worker.jpeg_seq
                     if not GLOBAL_SERVER.running:
+                        break
+                    try:
+                        rlist, _, _ = select.select([self.connection], [], [], 0)
+                        if rlist:
+                            peek = self.connection.recv(1, socket.MSG_PEEK)
+                            if not peek:
+                                break
+                    except Exception:
                         break
                     if jpeg is not None and seq != last_seq:
                         try:
