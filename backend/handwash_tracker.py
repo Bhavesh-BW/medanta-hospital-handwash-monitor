@@ -1012,6 +1012,7 @@ class StationWorker(threading.Thread):
         self.jpeg_seq = 0
         self.latest_snapshot = None
         self._last_mjpeg_ts = 0.0
+        self.mjpeg_clients = 0
         self._last_pub_ts = None
         self.fps = 0.0
         self.scan_ms = 0.0
@@ -1569,7 +1570,11 @@ class StationWorker(threading.Thread):
                     status = 'idle'
 
                 # Render HUD lazily: skip draw/resize/JPEG encode when no dashboard viewer is watching
-                need_hud = (self.latest_jpeg is None) or ((now - getattr(self, '_last_mjpeg_ts', 0.0)) < 5.0)
+                need_hud = (
+                    (self.latest_jpeg is None)
+                    or (getattr(self, 'mjpeg_clients', 0) > 0)
+                    or ((now - getattr(self, '_last_mjpeg_ts', 0.0)) < 2.0)
+                )
                 jpeg_bytes = None
                 if need_hud:
                     hud_frame = frame.copy()
@@ -1867,7 +1872,8 @@ class HandwashServer:
                         'total_persons': getattr(w, 'total_persons', 0),
                         'movements': list(getattr(w, 'active_movements', [])),
                         'error': w.error,
-                        'has_stream': w.latest_jpeg is not None
+                        'has_stream': w.latest_jpeg is not None,
+                        'mjpeg_viewers': getattr(w, 'mjpeg_clients', 0)
                     }
 
             stations = self.store.get_stations()
@@ -2108,37 +2114,53 @@ class HandwashRequestHandler(BaseHTTPRequestHandler):
             self.end_headers()
 
             last_seq = -1
-            while GLOBAL_SERVER.running:
-                worker = GLOBAL_SERVER.workers.get(station_id)
-                if worker is None or not worker.running:
-                    last_seq = -1
-                    time.sleep(0.1)
-                    continue
-                worker._last_mjpeg_ts = time.time()
-                jpeg = None
-                seq = last_seq
-                with worker.lock:
-                    if worker.jpeg_seq == last_seq or worker.latest_jpeg is None:
-                        worker.lock.wait_for(
-                            lambda: (not GLOBAL_SERVER.running) or (not worker.running) or (worker.jpeg_seq != last_seq and worker.latest_jpeg is not None),
-                            timeout=0.25,
-                        )
-                    if worker.running and worker.latest_jpeg is not None and worker.jpeg_seq != last_seq:
-                        jpeg = worker.latest_jpeg
-                        seq = worker.jpeg_seq
-                if not GLOBAL_SERVER.running:
-                    break
-                if jpeg is not None and seq != last_seq:
-                    try:
-                        self.wfile.write(b"--frame\r\n")
-                        self.wfile.write(b"Content-Type: image/jpeg\r\n")
-                        self.wfile.write(f"Content-Length: {len(jpeg)}\r\n\r\n".encode('ascii'))
-                        self.wfile.write(jpeg)
-                        self.wfile.write(b"\r\n")
-                        self.wfile.flush()
-                        last_seq = seq
-                    except Exception:
+            bound_worker = None
+            try:
+                while GLOBAL_SERVER.running:
+                    worker = GLOBAL_SERVER.workers.get(station_id)
+                    if worker is None or not worker.running:
+                        if bound_worker is not None:
+                            with bound_worker.lock:
+                                bound_worker.mjpeg_clients = max(0, bound_worker.mjpeg_clients - 1)
+                            bound_worker = None
+                        last_seq = -1
+                        time.sleep(0.1)
+                        continue
+                    if worker is not bound_worker:
+                        if bound_worker is not None:
+                            with bound_worker.lock:
+                                bound_worker.mjpeg_clients = max(0, bound_worker.mjpeg_clients - 1)
+                        bound_worker = worker
+                        with bound_worker.lock:
+                            bound_worker.mjpeg_clients += 1
+                    jpeg = None
+                    seq = last_seq
+                    with worker.lock:
+                        if worker.jpeg_seq == last_seq or worker.latest_jpeg is None:
+                            worker.lock.wait_for(
+                                lambda: (not GLOBAL_SERVER.running) or (not worker.running) or (worker.jpeg_seq != last_seq and worker.latest_jpeg is not None),
+                                timeout=0.25,
+                            )
+                        if worker.running and worker.latest_jpeg is not None and worker.jpeg_seq != last_seq:
+                            jpeg = worker.latest_jpeg
+                            seq = worker.jpeg_seq
+                    if not GLOBAL_SERVER.running:
                         break
+                    if jpeg is not None and seq != last_seq:
+                        try:
+                            self.wfile.write(b"--frame\r\n")
+                            self.wfile.write(b"Content-Type: image/jpeg\r\n")
+                            self.wfile.write(f"Content-Length: {len(jpeg)}\r\n\r\n".encode('ascii'))
+                            self.wfile.write(jpeg)
+                            self.wfile.write(b"\r\n")
+                            self.wfile.flush()
+                            last_seq = seq
+                        except Exception:
+                            break
+            finally:
+                if bound_worker is not None:
+                    with bound_worker.lock:
+                        bound_worker.mjpeg_clients = max(0, bound_worker.mjpeg_clients - 1)
             return
 
         # 7. Device Snapshot: /devices/<station_id>/snapshot.jpg

@@ -27,7 +27,54 @@ export default function App() {
   const [feedSource, setFeedSource] = useState('live');
   const [isVideoFullscreen, setIsVideoFullscreen] = useState(false);
   const [streamEpoch, setStreamEpoch] = useState(0);
+  const [isStreamPlaying, setIsStreamPlaying] = useState(true);
+  const isStreamPlayingRef = useRef(true);
+  const feedImgRef = useRef(null);
+  const fsImgRef = useRef(null);
   const videoFullscreenRef = useRef(null);
+
+  useEffect(() => {
+    isStreamPlayingRef.current = isStreamPlaying;
+  }, [isStreamPlaying]);
+
+  const abortLiveImgSockets = () => {
+    if (feedImgRef.current) {
+      try { feedImgRef.current.src = ''; } catch (_) {}
+    }
+    if (fsImgRef.current) {
+      try { fsImgRef.current.src = ''; } catch (_) {}
+    }
+  };
+
+  const pauseStream = () => {
+    abortLiveImgSockets();
+    if (isVideoFullscreen) {
+      if (document.fullscreenElement && document.exitFullscreen) {
+        document.exitFullscreen().catch(() => {});
+      }
+      setIsVideoFullscreen(false);
+    }
+    setIsStreamPlaying(false);
+  };
+
+  const resumeStream = () => {
+    setStreamEpoch((v) => v + 1);
+    setIsStreamPlaying(true);
+  };
+
+  const toggleStreamPlaying = () => {
+    if (isStreamPlaying) {
+      pauseStream();
+    } else {
+      resumeStream();
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      abortLiveImgSockets();
+    };
+  }, []);
 
   // Fetch state periodically
   const fetchState = async () => {
@@ -131,6 +178,9 @@ export default function App() {
 
   const openVideoFullscreen = () => {
     setStreamEpoch((v) => v + 1);
+    if (!isStreamPlaying) {
+      setIsStreamPlaying(true);
+    }
     setIsVideoFullscreen(true);
   };
 
@@ -139,7 +189,9 @@ export default function App() {
       document.exitFullscreen().catch(() => {});
     }
     setIsVideoFullscreen(false);
-    setStreamEpoch((v) => v + 1);
+    if (isStreamPlayingRef.current) {
+      setStreamEpoch((v) => v + 1);
+    }
   };
 
   useEffect(() => {
@@ -1112,10 +1164,18 @@ export default function App() {
             <div>
               <h3 className="panel-title">Live Scrub Station Feed</h3>
               <div style={{ fontSize: 12, color: '#0284c7', fontWeight: 600 }}>
-                {selectedStation.name} ({selectedWorker.fps ? `${selectedWorker.fps} FPS` : 'Connecting...'})
+                {selectedStation.name} ({isStreamPlaying ? (selectedWorker.fps ? `${selectedWorker.fps} FPS` : 'Connecting...') : 'Stream Paused · AI Active'})
               </div>
             </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className={`btn ${isStreamPlaying ? 'btn-secondary' : 'btn-primary'} btn-sm`}
+                onClick={toggleStreamPlaying}
+                title={isStreamPlaying ? "Pause live video stream to save server bandwidth (AI inference continues 24/7)" : "Resume live video stream"}
+              >
+                {isStreamPlaying ? '⏸ Pause' : '▶ Play'}
+              </button>
               <button
                 className="btn btn-secondary btn-sm"
                 onClick={openVideoFullscreen}
@@ -1133,41 +1193,90 @@ export default function App() {
           </div>
 
           <div
-            className={`feed-box-wrap ${selectedWorker.status === 'compliant' ? 'is-compliant' : selectedWorker.status === 'washing' ? 'is-washing' : ''}`}
-            onClick={() => openBigScreen(selectedStation)}
-            title="Click to open Little Big Screen Zone Setup"
+            className={`feed-box-wrap ${isStreamPlaying && selectedWorker.status === 'compliant' ? 'is-compliant' : isStreamPlaying && selectedWorker.status === 'washing' ? 'is-washing' : ''}`}
+            onClick={() => isStreamPlaying && openBigScreen(selectedStation)}
+            title={isStreamPlaying ? "Click to open Little Big Screen Zone Setup" : "Live stream paused — click Resume to view video"}
           >
-            {!isVideoFullscreen && (
-              <img
-                key={`card-${selectedStation.id}-${feedSource}-${streamEpoch}`}
-                className="feed-img"
-                src={`${API_BASE}/devices/${selectedStation.id}/stream.mjpg?v=${streamEpoch}`}
-                alt={selectedStation.name}
-                onError={() => setTimeout(() => setStreamEpoch((v) => v + 1), 1200)}
-              />
+            {isStreamPlaying ? (
+              <>
+                {!isVideoFullscreen && (
+                  <img
+                    ref={feedImgRef}
+                    key={`card-${selectedStation.id}-${feedSource}-${streamEpoch}`}
+                    className="feed-img"
+                    src={`${API_BASE}/devices/${selectedStation.id}/stream.mjpg?v=${streamEpoch}`}
+                    alt={selectedStation.name}
+                    onError={() => {
+                      if (isStreamPlayingRef.current) {
+                        setTimeout(() => {
+                          if (isStreamPlayingRef.current) {
+                            setStreamEpoch((v) => v + 1);
+                          }
+                        }, 1200);
+                      }
+                    }}
+                  />
+                )}
+
+                <div className="feed-hover-overlay">
+                  🔍 Click for Large Basin Setup
+                </div>
+
+                {/* Time Stamp overlay matching mockup */}
+                <div
+                  style={{
+                    position: 'absolute',
+                    bottom: 8,
+                    right: 8,
+                    background: 'rgba(0, 0, 0, 0.75)',
+                    color: '#f8fafc',
+                    padding: '2px 8px',
+                    borderRadius: 4,
+                    fontSize: 11,
+                    fontFamily: 'monospace',
+                    pointerEvents: 'none',
+                  }}
+                >
+                  {new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })} {new Date().toLocaleTimeString()}
+                </div>
+              </>
+            ) : (
+              <div
+                style={{
+                  width: '100%',
+                  height: '100%',
+                  minHeight: 220,
+                  background: '#0f172a',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  gap: 8,
+                  padding: '20px 16px',
+                  textAlign: 'center',
+                  color: '#94a3b8',
+                }}
+              >
+                <div style={{ fontSize: 30 }}>⏸️</div>
+                <div style={{ fontWeight: 700, color: '#f8fafc', fontSize: 14 }}>
+                  Live Stream Paused
+                </div>
+                <div style={{ fontSize: 11.5, color: '#94a3b8', maxWidth: '85%', lineHeight: 1.45 }}>
+                  Video transfer stopped to save server bandwidth. Background AI inference continues monitoring all scrub stations 24/7.
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    resumeStream();
+                  }}
+                  style={{ marginTop: 4 }}
+                >
+                  ▶ Resume Live Stream
+                </button>
+              </div>
             )}
-
-            <div className="feed-hover-overlay">
-              🔍 Click for Large Basin Setup
-            </div>
-
-            {/* Time Stamp overlay matching mockup */}
-            <div
-              style={{
-                position: 'absolute',
-                bottom: 8,
-                right: 8,
-                background: 'rgba(0, 0, 0, 0.75)',
-                color: '#f8fafc',
-                padding: '2px 8px',
-                borderRadius: 4,
-                fontSize: 11,
-                fontFamily: 'monospace',
-                pointerEvents: 'none',
-              }}
-            >
-              {new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })} {new Date().toLocaleTimeString()}
-            </div>
           </div>
 
           {/* Quick HUD Metrics under the video */}
@@ -1361,39 +1470,75 @@ export default function App() {
             justifyContent: 'center',
           }}
         >
-          <img
-            key={`fs-${selectedStation.id}-${feedSource}-${streamEpoch}`}
-            src={`${API_BASE}/devices/${selectedStation.id}/stream.mjpg?v=${streamEpoch}`}
-            alt={selectedStation.name}
-            onError={() => setTimeout(() => setStreamEpoch((v) => v + 1), 1200)}
-            style={{
-              width: '100%',
-              height: '100%',
-              objectFit: 'contain',
-              display: 'block',
-            }}
-          />
-          <button
-            type="button"
-            onClick={closeVideoFullscreen}
+          {isStreamPlaying && (
+            <img
+              ref={fsImgRef}
+              key={`fs-${selectedStation.id}-${feedSource}-${streamEpoch}`}
+              src={`${API_BASE}/devices/${selectedStation.id}/stream.mjpg?v=${streamEpoch}`}
+              alt={selectedStation.name}
+              onError={() => {
+                if (isStreamPlayingRef.current) {
+                  setTimeout(() => {
+                    if (isStreamPlayingRef.current) {
+                      setStreamEpoch((v) => v + 1);
+                    }
+                  }, 1200);
+                }
+              }}
+              style={{
+                width: '100%',
+                height: '100%',
+                objectFit: 'contain',
+                display: 'block',
+              }}
+            />
+          )}
+          <div
             style={{
               position: 'fixed',
               top: 18,
               right: 20,
               zIndex: 10000,
-              background: 'rgba(15, 23, 42, 0.78)',
-              color: '#f8fafc',
-              border: '1px solid rgba(255, 255, 255, 0.28)',
-              borderRadius: 8,
-              padding: '8px 14px',
-              fontSize: 13,
-              fontWeight: 600,
-              cursor: 'pointer',
-              backdropFilter: 'blur(6px)',
+              display: 'flex',
+              alignItems: 'center',
+              gap: 8,
             }}
           >
-            ✕ Return to Default View
-          </button>
+            <button
+              type="button"
+              onClick={pauseStream}
+              style={{
+                background: 'rgba(15, 23, 42, 0.78)',
+                color: '#f8fafc',
+                border: '1px solid rgba(255, 255, 255, 0.28)',
+                borderRadius: 8,
+                padding: '8px 14px',
+                fontSize: 13,
+                fontWeight: 600,
+                cursor: 'pointer',
+                backdropFilter: 'blur(6px)',
+              }}
+            >
+              ⏸ Pause Stream
+            </button>
+            <button
+              type="button"
+              onClick={closeVideoFullscreen}
+              style={{
+                background: 'rgba(15, 23, 42, 0.78)',
+                color: '#f8fafc',
+                border: '1px solid rgba(255, 255, 255, 0.28)',
+                borderRadius: 8,
+                padding: '8px 14px',
+                fontSize: 13,
+                fontWeight: 600,
+                cursor: 'pointer',
+                backdropFilter: 'blur(6px)',
+              }}
+            >
+              ✕ Return to Default View
+            </button>
+          </div>
         </div>
       )}
 
